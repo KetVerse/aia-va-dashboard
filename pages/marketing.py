@@ -47,8 +47,8 @@ MARKETING_PAGE = """
 <iframe src="/grid/mkt_signup" class="grid-frame" style="width:100%;height:420px;border:none;"></iframe>
 |>
 
-<|part|class_name=chart-card|
-**Self Onboarding Tracker**<|ⓘ|text|hover_text={self_ob_tip}|class_name=info-ico|>  *(view follows the nav-bar View dropdown)*
+<|part|class_name=chart-card|render={show_wa_self_ob}|
+**WA Self Onboarding Tracker**<|ⓘ|text|hover_text={self_ob_tip}|class_name=info-ico|>  *(view follows the nav-bar View dropdown)*
 
 <|part|class_name=gridholder gridholder-self_ob|
 <|{self_ob_json}|text|mode=raw|>

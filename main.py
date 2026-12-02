@@ -2232,6 +2232,10 @@ def _prep_clicks(df):
 #     the second) against atis_schema.tool_integration_status_v2's
 #     last_update_date for two real companies, so this reliably replaces
 #     that private-VPC-only table.
+# The WA self-onboarding tracker is HIDDEN for now (the marketing-page flow replaced it).
+# Set SHOW_WA_SELF_OB=1 in .env and restart to bring it back, e.g. to compare the two flows.
+# While hidden, its two database loads below are skipped too.
+SHOW_WA_SELF_OB = os.getenv("SHOW_WA_SELF_OB", "0") == "1"
 _SELF_OB_START = pd.Timestamp("2026-10-21")   # First day with real (non-test) WhatsApp
                                                # self-onboarding activity -- 19-20 Oct were
                                                # dead/test-only once internal identities are
@@ -2305,7 +2309,7 @@ def _load_self_ob_sessions():
     cols = ["session_id", "cohort_date", "created_account", "chose_self", "chose_accountant",
             "accountant_dropped", "accountant_invite_sent", "invite_accepted", "company_uuid"]
     out = pd.DataFrame(columns=cols)
-    if not WA_BOT_DATABASE_URL:
+    if not WA_BOT_DATABASE_URL or not SHOW_WA_SELF_OB:
         return out
     try:
         df = _q(WA_BOT_DATABASE_URL, f"""
@@ -2550,7 +2554,8 @@ def _self_ob_cohort_render(sessions_df, tally_df, view="Total"):
     for i in range(max(n_days, 1)):
         d = today - pd.Timedelta(days=i)
         agg = by_day.get(d, _EMPTY_AGG)
-        rows.append(_row(d.strftime("%d %b"), agg))
+        if any(v for k, v in agg.items() if k != "contacts"):   # days with nothing at all are left out
+            rows.append(_row(d.strftime("%d %b"), agg))
         day_aggs.append(agg)
 
     tot_agg = {k: sum(a[k] for a in day_aggs) for k in _EMPTY_AGG if k != "contacts"}
@@ -6527,7 +6532,8 @@ def _mkt_refresh(state):
     # page's own date range/channel filters (same pattern as Weekly Funnel
     # (8W)), but DOES follow the shared Total/Percentages view (_view) like
     # the UTM Source Cohort table.
-    state.self_ob_json = _self_ob_cohort_render(_SELF_OB_SESSIONS, _TALLY_CONNECTED, _view)
+    if SHOW_WA_SELF_OB:
+        state.self_ob_json = _self_ob_cohort_render(_SELF_OB_SESSIONS, _TALLY_CONNECTED, _view)
     state.mkt_signup_json = _mkt_signup_render(_MKT_SIGNUPS, _view)
 
     # WA Agent Reply Tracker -- also independent of this page's own date
@@ -7394,6 +7400,7 @@ mkt_sig_channel  = "All"
 mkt_view = "Total"; mkt_views = _MKT_VIEWS   # shared Total/Cost/Percentages view for both funnel tables
 mkt_monthly_json=""; mkt_weekly_json=""; mkt_utm_json=""; mkt_spend_df=pd.DataFrame(); mkt_cpl_fig=go.Figure()
 self_ob_json=""
+show_wa_self_ob = SHOW_WA_SELF_OB
 mkt_signup_json=""
 mkt_signup_tip = ("Marketing Page Signup Tracker\n"
                "• People who clicked Tally on the marketing page and signed up in the product.\n"
@@ -7403,7 +7410,7 @@ mkt_signup_tip = ("Marketing Page Signup Tracker\n"
                "• Total Integrated = they have an active Tally integration.\n"
                "• Hover Total Integrated for each user's phone and email.\n"
                "• Source: product user table, refreshed every 30 minutes (8am to 7pm IST).")
-self_ob_tip = ("Self Onboarding Tracker\n"
+self_ob_tip = ("WA Self Onboarding Tracker\n"
                "• Each row = the day a lead first messaged the WhatsApp bot.\n"
                "• Each column counts what that same group of leads did later, even if it took many days.\n"
                "• Numbers are lagging indicators tied to the signup day, not the day each step happened.\n"
