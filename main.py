@@ -2583,6 +2583,116 @@ def _self_ob_cohort_render(sessions_df, tally_df, view="Total"):
                             heat_cols={"Total Integrated": "green", "Signup→Integrated": "green"},
                             hdr_class_cols=hdr_groups)
 
+# ── Marketing Page Signup Tracker (Marketing page) ────────────────────────
+# New self-onboarding flow: a marketing-page visitor clicks the Tally CTA and
+# lands on the product signup page with their details pre-filled. Those users
+# are flagged is_external_signup in the product user table, so this tracker
+# reads that table directly (PROD_DATABASE_URL, a read-only user on the prod
+# RDS). The RDS sits in a private VPC: reachable from the VPS the dashboard
+# runs on, NOT from a laptop (locally the table just stays empty).
+# Cohort format like Self Onboarding Tracker: each row = IST signup day, every
+# later column follows that same group forward to today.
+#   Signups             all external signups (internal/test emails removed)
+#   Phone Verified      of those, phone number verified
+#   Connector Signed In the Tally connector signed in (UserAccessKey row exists)
+#   Total Integrated    an active Tally integration on any of the user's companies
+# Refreshed by _reload_data(), i.e. every :00/:30 IST from 08:00 to 19:00.
+PROD_DATABASE_URL = os.getenv("PROD_DATABASE_URL", "")
+_MKT_SIGNUP_START = pd.Timestamp("2026-11-25")   # first day of the new marketing-page signup flow
+_MKT_SIGNUP_INTERNAL_SQL = r"@(karboncard\.com|korefi\.ai|korefi\.com|aiaccountant\.com|example\.com)$|^test"
+
+def _load_mkt_signups():
+    """One row per external signup (IST signup day, email, phone, and whether
+    phone is verified / connector signed in / Tally integrated). Returns None
+    (not an empty frame) when the prod DB is unreachable, so _reload_data()
+    can keep the last good data."""
+    if not PROD_DATABASE_URL:
+        return None
+    try:
+        return _q(PROD_DATABASE_URL, f"""
+            SELECT (u."creation_Date" + interval '5 hours 30 minutes')::date AS day,
+                   u.email, u.phone_e164 AS phone,
+                   (u.phone_verified_at IS NOT NULL) AS phone_verified,
+                   EXISTS (SELECT 1 FROM app_schema."UserAccessKey" k
+                           WHERE k.user_uuid = u.user_uuid) AS connector_signed_in,
+                   EXISTS (
+                       SELECT 1
+                       FROM app_schema."UserCompany" uc
+                       JOIN app_schema."Company" c ON c.company_id = uc.company_id AND c.is_active
+                       JOIN atis_schema.tool_integration_status_v2 t
+                         ON t.company_uuid = c.company_uuid::uuid
+                        AND t.type = 'tally' AND t.status = 'Active'
+                       WHERE uc.user_id = u.user_id AND uc.is_active AND uc.status = 'ACTIVE'
+                   ) AS integrated
+            FROM app_schema."User" u
+            WHERE u.is_external_signup IS TRUE
+              AND (u."creation_Date" + interval '5 hours 30 minutes') >= '{_MKT_SIGNUP_START.strftime("%Y-%m-%d")}'
+              AND LOWER(COALESCE(u.email, '')) !~ '{_MKT_SIGNUP_INTERNAL_SQL}'
+        """, _tries=1, statement_timeout_ms=20000)
+    except Exception as ex:
+        print(f"[WARN] marketing-page signup load (prod DB) failed: {ex}")
+        return None
+
+def _mkt_signup_render(df, view="Total"):
+    """Marketing Page Signup Tracker grid: one row per day (newest first) from
+    _MKT_SIGNUP_START through today, plus a Total row. Hovering Total
+    Integrated lists "phone - email" per integrated user (same as the Self
+    Onboarding Tracker). Percentages view shows every column after Signups as
+    a % of that day's Signups."""
+    today = pd.Timestamp.today().normalize()
+    by_day = {}
+    if df is not None and len(df):
+        d = df.copy()
+        d["day"] = pd.to_datetime(d["day"]).dt.normalize()
+        for day, g in d.groupby("day"):
+            integ = g[g["integrated"]]
+            by_day[day] = {
+                "s": len(g), "p": int(g["phone_verified"].sum()),
+                "c": int(g["connector_signed_in"].sum()), "i": len(integ),
+                "tip": "\n".join(f"{r.phone or '—'} – {r.email or '—'}" for r in integ.itertuples())}
+    empty = {"s": 0, "p": 0, "c": 0, "i": 0, "tip": ""}
+    pct_view = (view == "Percentages")
+
+    def _cell(n, base):
+        val = (f"{round(n / base * 100) if base else 0}%") if pct_view else n
+        return (val, "cell-zero" if n == 0 else "", "")
+
+    def _row(label, a):
+        r = {"Day": (label, "", ""), "Signups": (a["s"], "cell-zero" if a["s"] == 0 else "", "")}
+        i_cell = _cell(a["i"], a["s"])
+        i_cell = (i_cell[0], i_cell[1], a["tip"])
+        if pct_view:
+            r["Signup→Phone"]      = _cell(a["p"], a["s"])
+            r["Signup→Connector"]  = _cell(a["c"], a["s"])
+            r["Signup→Integrated"] = i_cell
+        else:
+            r["Phone Verified"]      = _cell(a["p"], a["s"])
+            r["Connector Signed In"] = _cell(a["c"], a["s"])
+            r["Total Integrated"]    = i_cell
+        return r
+
+    rows, aggs = [], []
+    for k in range(max((today - _MKT_SIGNUP_START).days + 1, 1)):
+        day = today - pd.Timedelta(days=k)
+        a = by_day.get(day, empty)
+        rows.append(_row(day.strftime("%d %b"), a)); aggs.append(a)
+    tot = {k: sum(a[k] for a in aggs) for k in ("s", "p", "c", "i")}
+    tot["tip"] = "\n".join(a["tip"] for a in aggs if a["tip"])
+    rows.append(_row("Total", tot))
+
+    cols = list(rows[0].keys())
+    disp, class_cols, tip_cols = {}, {}, {}
+    for c in cols:
+        disp[c] = [r[c][0] for r in rows]
+        clv = [r[c][1] for r in rows]; tpv = [r[c][2] for r in rows]
+        if any(clv):
+            disp[c + "__cls"] = clv; class_cols[c] = c + "__cls"
+        if any(tpv):
+            disp[c + "__tip"] = tpv; tip_cols[c] = c + "__tip"
+    return grid_payload_b64(pd.DataFrame(disp), "Day", autosize=True, center_all=True, no_sort=True,
+                            sortable=False, class_cols=class_cols or None, tip_cols=tip_cols or None,
+                            heat_cols={"Total Integrated": "green", "Signup→Integrated": "green"})
+
 # ── WA Agent Reply Tracker (Marketing page) ───────────────────────────────
 # Per exports/GM WhatsApp Agent Data Dictionary for Dashboards.pdf. The GM
 # WhatsApp Agent went live 27 Oct 2026, 6:40pm IST (2026-10-27 13:10:00+00) --
@@ -3279,6 +3389,7 @@ _CLICKS = _prep_clicks(_load_clicks())
 _SELF_OB_SESSIONS = _load_self_ob_sessions()
 _TALLY_CONNECTED = _load_tally_connected(
     _SELF_OB_SESSIONS["company_uuid"].dropna().unique() if len(_SELF_OB_SESSIONS) else [])
+_MKT_SIGNUPS = _load_mkt_signups()
 _WA_AGENT_REPLY_LEADS = _load_wa_agent_reply()
 _INSTANT_DEMO_LEADS = _load_instant_demo_funnel()
 
@@ -3679,7 +3790,7 @@ def _reload_data():
     global _AIA, _VA, _AIA_LI, _VA_LI, _INCENTIVE_TARGETS, _MKT, _UPL, _SYN, _ACT_EVENTS, _DVIEW_EVENTS
     global _EMAIL_ACCT, _ACTIVE_WEEKS, _ACTIVE_WEEKS_UPL, _ACTIVE_WEEKS_SYN, _ACTIVE_WEEKS_EV, _ACCT_DATES, _REAL_DATES, _INTEG_FUNNEL, _ONBOARD_DATES, _ACCT_PHONE, _CONTACT_ID, _INTERNAL_ACCTS, _BILLING_END, _LAST_SYNC, _ACCT_BY_EMAIL, _CBILL, _DB_EVENTS
     global _RAW_GA, _RAW_CONV, _RAW_CONTACTS, _GA, _CONV, _CONTACTS, _FT_HEALTH_DF, _POCGAP_DF, _aiaBOT, _GM_SLOTS, _WA_LOG, _CLICKS
-    global _SELF_OB_SESSIONS, _TALLY_CONNECTED, _WA_AGENT_REPLY_LEADS, _INSTANT_DEMO_LEADS, _DATA_VERSION
+    global _SELF_OB_SESSIONS, _TALLY_CONNECTED, _WA_AGENT_REPLY_LEADS, _INSTANT_DEMO_LEADS, _DATA_VERSION, _MKT_SIGNUPS
     _RAW_AIA, _RAW_VA, _RAW_LI, _RAW_INC, _RAW_MKT, _RAW_UPL, _RAW_SYN, _RAW_ACT = _load_all()
     _RAW_GA, _RAW_CONV, _RAW_CONTACTS = _load_signals()
     _GA, _CONV, _CONTACTS = _prep_signals(_RAW_GA, _RAW_CONV, _RAW_CONTACTS)
@@ -3689,6 +3800,9 @@ def _reload_data():
     _SELF_OB_SESSIONS = _load_self_ob_sessions()
     _TALLY_CONNECTED = _load_tally_connected(
         _SELF_OB_SESSIONS["company_uuid"].dropna().unique() if len(_SELF_OB_SESSIONS) else [])
+    _new_signups = _load_mkt_signups()
+    if _new_signups is not None:          # prod DB hiccup: keep the last good numbers
+        _MKT_SIGNUPS = _new_signups
     _WA_AGENT_REPLY_LEADS = _load_wa_agent_reply()
     _INSTANT_DEMO_LEADS = _load_instant_demo_funnel()
     _AIA = _prep_aia(_RAW_AIA)
@@ -6414,6 +6528,7 @@ def _mkt_refresh(state):
     # (8W)), but DOES follow the shared Total/Percentages view (_view) like
     # the UTM Source Cohort table.
     state.self_ob_json = _self_ob_cohort_render(_SELF_OB_SESSIONS, _TALLY_CONNECTED, _view)
+    state.mkt_signup_json = _mkt_signup_render(_MKT_SIGNUPS, _view)
 
     # WA Agent Reply Tracker -- also independent of this page's own date
     # range/channel filters, but DOES follow the shared Total/Percentages
@@ -7279,6 +7394,15 @@ mkt_sig_channel  = "All"
 mkt_view = "Total"; mkt_views = _MKT_VIEWS   # shared Total/Cost/Percentages view for both funnel tables
 mkt_monthly_json=""; mkt_weekly_json=""; mkt_utm_json=""; mkt_spend_df=pd.DataFrame(); mkt_cpl_fig=go.Figure()
 self_ob_json=""
+mkt_signup_json=""
+mkt_signup_tip = ("Marketing Page Signup Tracker\n"
+               "• People who clicked Tally on the marketing page and signed up in the product.\n"
+               "• Each row = the signup day. Counts keep rising as that group moves forward.\n"
+               "• Signups = all external signups. Phone Verified = of those, phone verified.\n"
+               "• Connector Signed In = their Tally connector has signed in.\n"
+               "• Total Integrated = they have an active Tally integration.\n"
+               "• Hover Total Integrated for each user's phone and email.\n"
+               "• Source: product user table, refreshed every 30 minutes (8am to 7pm IST).")
 self_ob_tip = ("Self Onboarding Tracker\n"
                "• Each row = the day a lead first messaged the WhatsApp bot.\n"
                "• Each column counts what that same group of leads did later, even if it took many days.\n"

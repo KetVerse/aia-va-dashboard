@@ -39,7 +39,16 @@ MARKETING_PAGE = """
 |>
 
 <|part|class_name=chart-card|
-**Self Onboarding Tracker** <|ⓘ|text|hover_text={self_ob_tip}|class_name=info-ico|>  *(view follows the nav-bar View dropdown)*
+**Marketing Page Signup Tracker** <|ⓘ|text|hover_text={mkt_signup_tip}|class_name=info-ico|>  *(view follows the nav-bar View dropdown)*
+
+<|part|class_name=gridholder gridholder-mkt_signup|
+<|{mkt_signup_json}|text|mode=raw|>
+|>
+<iframe src="/grid/mkt_signup" class="grid-frame" style="width:100%;height:420px;border:none;"></iframe>
+|>
+
+<|part|class_name=chart-card|
+**Self Onboarding Tracker**<|ⓘ|text|hover_text={self_ob_tip}|class_name=info-ico|>  *(view follows the nav-bar View dropdown)*
 
 <|part|class_name=gridholder gridholder-self_ob|
 <|{self_ob_json}|text|mode=raw|>
