@@ -8367,11 +8367,24 @@ def _aiabot_refresh(state):
                                         cos=("co_key", "nunique")).reset_index()
         wk["_range"] = wk["_wkstart"].dt.strftime("%d %b") + " – " + (wk["_wkstart"] + pd.Timedelta(days=6)).dt.strftime("%d %b")
         _msgmax = float(wk["msgs"].max()); _comax = float(wk["cos"].max())
-        # bold Messages value sits above each bar
-        figC.add_bar(x=wk["_wkstart"], y=wk["msgs"], name="Messages", marker_color="#3b82c4", yaxis="y",
-                     text=[f"<b>{int(v)}</b>" for v in wk["msgs"]], textposition="outside",
-                     textfont=dict(size=11, color="#1a3a6b", family="Inter,sans-serif"), cliponaxis=False,
-                     customdata=wk["_range"], hovertemplate="Week %{customdata}<br>Messages: %{y}<extra></extra>")
+        # Stacked bar: each week's messages split into Uploads / Queries (and Voice, so the
+        # stack still adds up to the total). The segment value sits ON the segment, so it
+        # disappears with the series when toggled off in the legend; the week total is in the
+        # hover only (a label above the bar could not follow a toggled-off series).
+        _cnt = (dd.groupby(["_wkstart", "interaction_type"]).size().unstack(fill_value=0)
+                  .reindex(wk["_wkstart"]).fillna(0))
+        _cd = [[rg, int(t)] for rg, t in zip(wk["_range"], wk["msgs"])]
+        for itype, label, color in [("upload", "Uploads", "#3b82c4"), ("query", "Queries", "#e0872f"),
+                                    ("voice", "Voice", "#7b8794")]:
+            if itype not in _cnt.columns or not _cnt[itype].any():
+                continue
+            _v = _cnt[itype].astype(int).tolist()
+            figC.add_bar(x=wk["_wkstart"], y=_v, name=label, marker_color=color, yaxis="y",
+                         text=[f"<b>{n}</b>" if n else "" for n in _v], textposition="inside",
+                         insidetextanchor="middle",
+                         textfont=dict(size=10, color="#ffffff", family="Inter,sans-serif"),
+                         customdata=_cd,
+                         hovertemplate="Week %{customdata[0]}<br>" + label + ": %{y}<br>Total messages: %{customdata[1]}<extra></extra>")
         figC.add_scatter(x=wk["_wkstart"], y=wk["cos"], name="Active companies", legendgroup="wa_co",
                          mode="lines+markers", line=dict(color="#1f4e79", width=3),
                          marker=dict(color="#1f4e79", size=7), yaxis="y2",
@@ -8400,7 +8413,8 @@ def _aiabot_refresh(state):
         xaxis_cfg = dict(tickmode="array", tickvals=wk["_wkstart"].tolist(),
                          ticktext=wk["_wkstart"].dt.strftime("%d %b").tolist())
     xaxis_cfg["tickfont"] = _WA_AXIS
-    figC.update_layout(height=400, margin=dict(l=40, r=40, t=36, b=48),
+    figC.update_layout(height=400, margin=dict(l=40, r=40, t=36, b=48), barmode="stack",
+                       uniformtext=dict(minsize=8, mode="hide"),
                        paper_bgcolor=_bg, plot_bgcolor=_bg, font=_font,
                        legend=dict(orientation="h", y=-0.2, font=_WA_LEG), xaxis=xaxis_cfg,
                        yaxis=dict(title=dict(text="Messages", font=_WA_AXIS), tickfont=_WA_AXIS,
