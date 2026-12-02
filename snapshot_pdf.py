@@ -55,7 +55,7 @@ GRID_FILTERS = {
     # the date cell must be a "dd-MMM-yy" string. The values entry is ignored.
     "cs_usage":     ("Usage Active Days (28d)", "drop", ["0"]),
     # "" too: trials that started >28 days ago have a blank count (no usage data for their window)
-    "aia_ft":       ("Usage Active Days (since FT)", "drop", ["0", ""]),   # Free Trial Usage & Health
+    "aia_ft":       ("FT Active Days", "drop", ["0", ""]),   # Free Trial Usage & Health
     "vaf_tat":      ("TAT Status",              "drop", ["Parked", "Churned"]),
     "vaf_ar":       ("Due Status",              "drop", ["Churned"]),
     # Unmapped Deals & Signups: keep a row only if its Sign Up Date OR Integration

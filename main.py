@@ -3253,7 +3253,7 @@ def _prep_aia(df):
     df = _dates(df, ["create_date","ds_date","dc_date","eta_pay_date","payment_date",
                      "integration_done_date","activation_date","adopted_date","renewed_date",
                      "parked_date","discard_date","closed_lost_date","churned_date",
-                     "aia_bot_date","ft_start_date"])
+                     "aia_bot_date","ft_start_date","ft_activated_date"])
     df = _nums(df, ["amount_paid","prospect_score","days_extended"])
     if "amount?" in df.columns:
         df["amount_expected"] = pd.to_numeric(df["amount?"], errors="coerce").fillna(0)
@@ -4391,7 +4391,7 @@ def _build_ft_health_df():
             # The 28-day columns stay in this frame (the FT Activated tracker API in
             # grid_server reads them); the FT grid shows the since-FT-start versions below.
             "Usage Active Days (28d)": active_days,
-            "Usage Active Days (since FT)": _active_ft,
+            "FT Active Days": _active_ft,
             # Hover on the Active Days cell: 28-day WhatsApp-bot query / upload totals.
             "__botTip": (f"Bot Queries: {bot_q} · Bot Uploads: {bot_u}" if (bot_q or bot_u) else ""),
             "Activity Score": activity_score,
@@ -4535,17 +4535,18 @@ def _apply_ft_filter(state):
     d = (d.assign(__k=_k).sort_values("__k", ascending=False, na_position="last")
            .drop(columns="__k").reset_index(drop=True))
     d.insert(0, "Sl no", range(1, len(d) + 1))
-    # Show usage since the FT start date (a trial is 7 days at most), not the 28-day window;
-    # the 28-day columns are only kept in aia_ft_all for the tracker API.
-    d = d.drop(columns=["Usage Active Days (28d)", "Usage Streak Last 28D (desc)"], errors="ignore")
+    # Active Days shows usage inside the trial window (FT start date up to FT end); the
+    # streak shows the last 28 days. The 28-day active-days count and the since-FT streak
+    # stay in aia_ft_all (the tracker API reads the 28-day columns).
+    d = d.drop(columns=["Usage Active Days (28d)", "Usage Streak Since FT Start"], errors="ignore")
     state.aia_ft_json = grid_payload_b64(
         d, no_sort=True, rownum_col="Sl no",
         col_w={"Deal Name": 300, "Pain Point": 270},
-        streak_cols=["Usage Streak Since FT Start"],
+        streak_cols=["Usage Streak Last 28D (desc)"],
         center_cols=["FT Start Date", "FT End Date"], date_cols=["FT Start Date", "FT End Date"],
-        heat_cols={"Usage Active Days (since FT)": "green", "Activity Score": "blue"},
+        heat_cols={"FT Active Days": "green", "Activity Score": "blue"},
         class_cols={"FT End Date": "__ftendcls"},
-        tip_cols={"Usage Active Days (since FT)": "__botTip"},
+        tip_cols={"FT Active Days": "__botTip"},
         link_cols={"Deal Name": ("record_id", "https://app-na2.hubspot.com/contacts/39668252/record/0-3/")})
 
 
@@ -4825,8 +4826,13 @@ def _aia_ops_refresh(state):
         new_li = li_sub[li_sub["recurring_type"]=="New"] if "recurring_type" in li_sub.columns and len(li_sub[li_sub["recurring_type"]=="New"]) else li_sub
         paid_no_refund = pd2[pd2["asked_refund"] != "Yes"] if "asked_refund" in pd2.columns else pd2
         _o_ft = _rng(o, "ft_start_date", s, e)   # FT started in range; Activated = >=2 real-usage days in 28d
-        _o_ft_act = (_o_ft[_o_ft["login_email_id"].map(_ft_activated_email)]
-            ["record_id"].nunique() if len(_o_ft) else 0)
+        if "ft_activated_date" in o.columns:
+            # FT Activated = this GM's deals that ENTERED the Free Trial Activated stage in
+            # the period (HubSpot's own stage-entry date, synced into aia_live.ft_activated_date).
+            _o_ft_act = _rng(o, "ft_activated_date", s, e)["record_id"].nunique()
+        else:   # column not in aia_live yet: the old dashboard-computed number
+            _o_ft_act = (_o_ft[_o_ft["login_email_id"].map(_ft_activated_email)]
+                ["record_id"].nunique() if len(_o_ft) else 0)
         # VA revenue for this GM (same paid basis as AIA: max amount per deal, paid
         # within range) and Tot Revenue = AIA + VA. VA carries a one-time amount in
         # its own ot_amount_paid/ot_payment_date pair, so _va_paid_rev dates each
@@ -7339,7 +7345,8 @@ cs_usage_tip = ("• Hover a dot for that day's event counts.\n"
                 "Monthly: ≤20 / 21–27 / >27")
 aia_ft_tip = ("• Every AIA Unpaid deals with a known FT start date\n"
               "• FT End Date is orange if duration is completed\n"
-              "• Usage Active Days and the streak cover only the trial window: FT start date up to the FT end (7 days at most), and up to today while the trial is running. Blank when the trial started more than 28 days ago. Activity Score is still the 28-day measure\n"
+              "• FT Active Days covers only the trial window: FT start date up to the FT end (7 days at most), and up to today while the trial is running. Blank when the trial started more than 28 days ago\n"
+              "• Usage Streak and Activity Score cover the last 28 days (left = today)\n"
               "• Pain Point = the lead's own answer to the automated WhatsApp question (Bill entries / Bank entries / Books not up to date / Something else). Blank = no answer yet\n"
               "🟢 Accounting Sync / Recon processed\n"
               "🔵 Login / Dashboard-viewed / WA bot query\n"
