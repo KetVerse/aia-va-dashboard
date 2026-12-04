@@ -8048,7 +8048,11 @@ def _auto_refresh_loop(gui):
     """Re-pull data and push it to all connected sessions on every :00 / :30 clock
     mark (IST), from 08:00 (first) through 19:00 (last) inclusive. These are absolute
     clock times and do not drift with the container start time; the startup data load
-    is a separate, immediate refresh on top of this schedule."""
+    is a separate, immediate refresh on top of this schedule.
+    One extra refresh at 05:45 IST: the container counts days in UTC, which flips to the
+    new day at 05:30 IST, and the 05:35-05:45 feeder workflows have loaded the overnight
+    data, so the tables are fresh and anchored on the new day for the early FT Activity
+    Tracker run."""
     while True:
         now = datetime.now(_IST)
         # sleep until the next half-hour clock boundary (:00 or :30)
@@ -8056,11 +8060,14 @@ def _auto_refresh_loop(gui):
             nxt = now.replace(minute=30, second=0, microsecond=0)
         else:
             nxt = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+        early = now.replace(hour=5, minute=45, second=0, microsecond=0)
+        if now < early < nxt:
+            nxt = early
         _time.sleep(max(1, (nxt - now).total_seconds()))
 
         t = datetime.now(_IST)
-        # window: 08:00 first .. 19:00 last (19:30+ and overnight are skipped)
-        within = (8 <= t.hour <= 18) or (t.hour == 19 and t.minute == 0)
+        # window: 08:00 first .. 19:00 last, plus the single 05:45 refresh
+        within = (8 <= t.hour <= 18) or (t.hour == 19 and t.minute == 0) or (t.hour == 5 and t.minute == 45)
         if within:
             try:
                 _reload_data()
