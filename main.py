@@ -34,6 +34,11 @@ from taipy.gui import Gui, navigate
 _IST = timezone(timedelta(hours=5, minutes=30))
 
 from grid_server import grid_bp, grid_payload_b64, pie_payload_b64
+import grid_server as _grid_server
+# Hand the LIVE dashboard globals to grid_server, so /api/ft-activity-scores reads the
+# same data the 30-min refresh updates (a plain `import main` there loaded a second,
+# never-refreshed copy of this file because the app runs as __main__).
+_grid_server.LIVE_MAIN_GLOBALS = globals()
 
 load_dotenv()
 

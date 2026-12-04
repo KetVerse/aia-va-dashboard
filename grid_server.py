@@ -223,6 +223,19 @@ def _streak_to_notes(streak, anchor):
     return "\n\n".join(blocks)
 
 
+LIVE_MAIN_GLOBALS = None   # set by main.py: its live module globals
+
+
+class _LiveMain:
+    """Attribute view over the running main.py's globals (read on every access, so a
+    data reload that rebinds a global is always seen)."""
+    def __getattr__(self, k):
+        g = LIVE_MAIN_GLOBALS
+        if g is None or k not in g:
+            raise AttributeError(k)
+        return g[k]
+
+
 @grid_bp.route("/api/ft-activity-scores")
 def ft_activity_scores():
     """JSON feed for the FT Live Tracker daily sync. For every Free-Trial deal (the
@@ -237,8 +250,11 @@ def ft_activity_scores():
     that moves deals to "Free Trial Activated" reads these instead of re-implementing
     the rule, so the stage and the dashboard can't drift apart."""
     from datetime import date as _date
-    import main
-    df = main._build_ft_health_df()           # cached; record_id + Activity Score + streak
+    if LIVE_MAIN_GLOBALS is not None:
+        main = _LiveMain()                    # the running dashboard's own, refreshed data
+    else:
+        import main
+    df = main._build_ft_health_df()          # cached; record_id + Activity Score + streak
     anchor = pd.Timestamp(_date.today()).normalize()   # today
     out = []
     if df is not None and len(df):
