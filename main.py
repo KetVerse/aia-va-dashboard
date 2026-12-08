@@ -1468,7 +1468,9 @@ def _mrr_matrix(li, refund_map, mode, add_onetime=False, as_of=None, add_new=Fal
         _bstart = li["date_paid"]
     li["start_p"]  = _bstart.dt.to_period("M")
     li["cohort_p"] = li["cohort_month"].dt.to_period("M")
-    if refund_map is not None:
+    if "refund_given" in li.columns:
+        li = li[li["refund_given"] != True]
+    elif refund_map is not None:
         ref = li["record_id"].map(refund_map).astype("string").str.strip().str.lower()
         li = li[(ref != "yes").fillna(True)]
     if len(li) == 0:
@@ -1566,7 +1568,9 @@ def _distinct_payers_by_month(li, refund_map, cols):
     which would count them twice. Used for the retention 'Total Payments' row."""
     d = li.dropna(subset=["date_paid"])
     d = d[d["recurring_type"].isin(["New", "Renewal", "One-time"])]
-    if refund_map is not None:
+    if "refund_given" in d.columns:
+        d = d[d["refund_given"] != True]
+    elif refund_map is not None:
         ref = d["record_id"].map(refund_map).astype("string").str.strip().str.lower()
         d = d[(ref != "yes").fillna(True)]
     by = d.groupby(d["date_paid"].dt.to_period("M"))["record_id"].nunique()
