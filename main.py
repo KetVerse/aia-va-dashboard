@@ -2617,51 +2617,78 @@ def _self_ob_cohort_render(sessions_df, tally_df, view="Total"):
 # ── Marketing Page Signup Tracker (Marketing page) ────────────────────────
 # New self-onboarding flow: a marketing-page visitor clicks the Tally CTA and
 # lands on the product signup page with their details pre-filled. Those users
-# are flagged is_external_signup in the product user table, so this tracker
-# reads that table directly (PROD_DATABASE_URL, a read-only user on the prod
-# RDS). The RDS sits in a private VPC: reachable from the VPS the dashboard
-# runs on, NOT from a laptop (locally the table just stays empty).
+# are flagged is_external_signup in the product user table. Everything here
+# now comes from Supabase (SUPABASE_URL), reachable from a laptop too:
+#   public.aia_user_profiles   one row per product user, mirrored hourly from
+#                              prod app_schema."User" by the n8n "AiA Identity
+#                              Sync" workflow (is_external_signup,
+#                              acquisition_source, creation_date, phone,
+#                              phone_verified_at, recent_company_uuid), plus
+#                              first-time Mixpanel milestones written within
+#                              seconds by the "Mixpanel Webhooks" workflow and
+#                              hourly by "Mixpanel all Events/Activities"
+#                              (invitation_shared_at, user_invited_at,
+#                              connector_downloaded_at, connector_logged_in_at).
+#   public.aia_onboarding_events  Mixpanel "Integration status" Tally/Success
+#                              = the company's Tally connection succeeded
+#                              (confirmed to the second against prod
+#                              atis_schema.tool_integration_status_v2).
+# This replaced a direct prod-RDS read (PROD_DATABASE_URL, private VPC, only
+# reachable from the VPS); Signups / Phone Verified / Total Integrated were
+# checked day-by-day against that prod query before switching.
 # Cohort format like Self Onboarding Tracker: each row = IST signup day, every
 # later column follows that same group forward to today.
 #   Signups             all external signups (internal/test emails removed)
 #   Phone Verified      of those, phone number verified
-#   Connector Signed In the Tally connector signed in (UserAccessKey row exists)
-#   Total Integrated    an active Tally integration on any of the user's companies
+#   Invitation Shared   Mixpanel "Invitation Share Initiated" (first time, per user)
+#   User Invited        Mixpanel "User Invited" (first time, per user)
+#   Connector Downloaded Mixpanel "Tally Connector Downloaded" (first time, per user)
+#   Connector Signed In Mixpanel "Tally Connector Logged In" (= prod UserAccessKey
+#                       row; cohorts before 5 Dec 2026 were backfilled from it)
+#   Total Integrated    Tally success event by the user, or by the company on
+#                       their profile (recent_company_uuid), or by any company
+#                       in aia_memberships for them. The company paths matter:
+#                       the integration is often done by another user of the
+#                       same firm (an accountant), not the signup itself.
 # Refreshed by _reload_data(), i.e. every :00/:30 IST from 08:00 to 19:00.
-PROD_DATABASE_URL = os.getenv("PROD_DATABASE_URL", "")
 _MKT_SIGNUP_START = pd.Timestamp("2026-11-25")   # first day of the new marketing-page signup flow
 _MKT_SIGNUP_INTERNAL_SQL = r"@(karboncard\.com|korefi\.ai|korefi\.com|aiaccountant\.com|example\.com)$|^test"
 
 def _load_mkt_signups():
     """One row per external signup (IST signup day, email, phone, and whether
-    phone is verified / connector signed in / Tally integrated). Returns None
-    (not an empty frame) when the prod DB is unreachable, so _reload_data()
-    can keep the last good data."""
-    if not PROD_DATABASE_URL:
+    each later step happened). Returns None (not an empty frame) when Supabase
+    is unreachable, so _reload_data() can keep the last good data."""
+    if not SUPABASE_URL:
         return None
     try:
-        return _q(PROD_DATABASE_URL, f"""
-            SELECT (u."creation_Date" + interval '5 hours 30 minutes')::date AS day,
-                   u.email, u.phone_e164 AS phone,
-                   (u.phone_verified_at IS NOT NULL) AS phone_verified,
-                   EXISTS (SELECT 1 FROM app_schema."UserAccessKey" k
-                           WHERE k.user_uuid = u.user_uuid) AS connector_signed_in,
-                   EXISTS (
-                       SELECT 1
-                       FROM app_schema."UserCompany" uc
-                       JOIN app_schema."Company" c ON c.company_id = uc.company_id AND c.is_active
-                       JOIN atis_schema.tool_integration_status_v2 t
-                         ON t.company_uuid = c.company_uuid::uuid
-                        AND t.type = 'tally' AND t.status = 'Active'
-                       WHERE uc.user_id = u.user_id AND uc.is_active AND uc.status = 'ACTIVE'
+        return _q(SUPABASE_URL, f"""
+            WITH integ AS (
+                SELECT user_id, company_id
+                FROM public.aia_onboarding_events
+                WHERE event_name = 'Integration status' AND type = 'Tally' AND status = 'Success'
+            )
+            SELECT (p.creation_date AT TIME ZONE 'Asia/Kolkata')::date AS day,
+                   p.user_id AS user_uuid,
+                   p.email, p.phone,
+                   (p.phone_verified_at       IS NOT NULL) AS phone_verified,
+                   (p.invitation_shared_at    IS NOT NULL) AS invitation_shared,
+                   (p.user_invited_at         IS NOT NULL) AS user_invited,
+                   (p.connector_downloaded_at IS NOT NULL) AS connector_downloaded,
+                   (p.connector_logged_in_at  IS NOT NULL) AS connector_signed_in,
+                   (   EXISTS (SELECT 1 FROM integ i WHERE i.user_id = p.user_id)
+                    OR EXISTS (SELECT 1 FROM integ i WHERE i.company_id = p.recent_company_uuid)
+                    OR EXISTS (SELECT 1 FROM public.aia_memberships m
+                               JOIN integ i ON i.company_id = m.company_id
+                               WHERE m.user_id = p.user_id)
                    ) AS integrated
-            FROM app_schema."User" u
-            WHERE u.is_external_signup IS TRUE
-              AND (u."creation_Date" + interval '5 hours 30 minutes') >= '{_MKT_SIGNUP_START.strftime("%Y-%m-%d")}'
-              AND LOWER(COALESCE(u.email, '')) !~ '{_MKT_SIGNUP_INTERNAL_SQL}'
+            FROM public.aia_user_profiles p
+            WHERE p.is_external_signup IS TRUE
+              AND p.creation_date IS NOT NULL
+              AND (p.creation_date AT TIME ZONE 'Asia/Kolkata')::date >= '{_MKT_SIGNUP_START.strftime("%Y-%m-%d")}'
+              AND LOWER(COALESCE(p.email, '')) !~ '{_MKT_SIGNUP_INTERNAL_SQL}'
         """, _tries=1, statement_timeout_ms=20000)
     except Exception as ex:
-        print(f"[WARN] marketing-page signup load (prod DB) failed: {ex}")
+        print(f"[WARN] marketing-page signup load (Supabase) failed: {ex}")
         return None
 
 def _mkt_signup_render(df, view="Total"):
@@ -2675,13 +2702,18 @@ def _mkt_signup_render(df, view="Total"):
     if df is not None and len(df):
         d = df.copy()
         d["day"] = pd.to_datetime(d["day"]).dt.normalize()
+        for c in ("connector_downloaded", "invitation_shared", "user_invited"):
+            if c not in d.columns:                # older cached frame without the Mixpanel columns
+                d[c] = False
         for day, g in d.groupby("day"):
             integ = g[g["integrated"]]
             by_day[day] = {
                 "s": len(g), "p": int(g["phone_verified"].sum()),
+                "d": int(g["connector_downloaded"].sum()),
                 "c": int(g["connector_signed_in"].sum()), "i": len(integ),
+                "v": int(g["invitation_shared"].sum()), "u": int(g["user_invited"].sum()),
                 "tip": "\n".join(f"{r.phone or '—'} – {r.email or '—'}" for r in integ.itertuples())}
-    empty = {"s": 0, "p": 0, "c": 0, "i": 0, "tip": ""}
+    empty = {"s": 0, "p": 0, "d": 0, "c": 0, "i": 0, "v": 0, "u": 0, "tip": ""}
     pct_view = (view == "Percentages")
 
     def _cell(n, base):
@@ -2693,13 +2725,19 @@ def _mkt_signup_render(df, view="Total"):
         i_cell = _cell(a["i"], a["s"])
         i_cell = (i_cell[0], i_cell[1], a["tip"])
         if pct_view:
-            r["Signup→Phone"]      = _cell(a["p"], a["s"])
-            r["Signup→Connector"]  = _cell(a["c"], a["s"])
-            r["Signup→Integrated"] = i_cell
+            r["Signup→Phone"]         = _cell(a["p"], a["s"])
+            r["Signup→Invite Shared"] = _cell(a["v"], a["s"])
+            r["Signup→Invited"]       = _cell(a["u"], a["s"])
+            r["Signup→Downloaded"]    = _cell(a["d"], a["s"])
+            r["Signup→Connector"]     = _cell(a["c"], a["s"])
+            r["Signup→Integrated"]    = i_cell
         else:
-            r["Phone Verified"]      = _cell(a["p"], a["s"])
-            r["Connector Signed In"] = _cell(a["c"], a["s"])
-            r["Total Integrated"]    = i_cell
+            r["Phone Verified"]       = _cell(a["p"], a["s"])
+            r["Invitation Shared"]    = _cell(a["v"], a["s"])
+            r["User Invited"]         = _cell(a["u"], a["s"])
+            r["Connector Downloaded"] = _cell(a["d"], a["s"])
+            r["Connector Signed In"]  = _cell(a["c"], a["s"])
+            r["Total Integrated"]     = i_cell
         return r
 
     rows, aggs = [], []
@@ -2707,7 +2745,7 @@ def _mkt_signup_render(df, view="Total"):
         day = today - pd.Timedelta(days=k)
         a = by_day.get(day, empty)
         rows.append(_row(day.strftime("%d %b"), a)); aggs.append(a)
-    tot = {k: sum(a[k] for a in aggs) for k in ("s", "p", "c", "i")}
+    tot = {k: sum(a[k] for a in aggs) for k in ("s", "p", "d", "c", "i", "v", "u")}
     tot["tip"] = "\n".join(a["tip"] for a in aggs if a["tip"])
     rows.append(_row("Total", tot))
 
@@ -3437,19 +3475,6 @@ if "incentive_type" in _INCENTIVE_TARGETS.columns:
 else:
     _INCENTIVE_TARGETS["incentive_type"] = "Revenue"
 
-# SGM pods (per Rohan Sinha, Nov 2026) -- GMs are grouped into pods, each led by
-# an SGM, for a team-level ranking table on the AIA OPS page. Membership lives
-# in incentive_targets.led_by (one GM -> one SGM name, PER MONTH, alongside
-# their target row) rather than a hardcoded roster here, so a GM moving pods
-# mid-year is picked up automatically instead of needing a code change.
-# _POD_NAMES only maps an SGM's name -> their pod's chosen display name (rare
-# to change).
-_POD_NAMES = {
-    "Eshita Chauhan": "10K Achievers",
-    "Harsh Khatri":   "Apex Powerhouse",
-    "Zuber Ahmed":    "Spartans",
-}
-
 _MKT = _RAW_MKT.copy()
 if "day" in _MKT.columns:
     _MKT["day"] = pd.to_datetime(_MKT["day"], errors="coerce")
@@ -3832,7 +3857,7 @@ def _reload_data():
     _TALLY_CONNECTED = _load_tally_connected(
         _SELF_OB_SESSIONS["company_uuid"].dropna().unique() if len(_SELF_OB_SESSIONS) else [])
     _new_signups = _load_mkt_signups()
-    if _new_signups is not None:          # prod DB hiccup: keep the last good numbers
+    if _new_signups is not None:          # Supabase hiccup: keep the last good numbers
         _MKT_SIGNUPS = _new_signups
     _WA_AGENT_REPLY_LEADS = _load_wa_agent_reply()
     _INSTANT_DEMO_LEADS = _load_instant_demo_funnel()
@@ -4985,7 +5010,6 @@ def _aia_ops_refresh(state):
                  "Base Target","Adjusted Target","Achievement %","Incentive Tier","Incentive Payout"]
     if len(_INCENTIVE_TARGETS) == 0:
         state.aia_incentive_json = grid_payload_b64(pd.DataFrame())
-        state.aia_pods_json = grid_payload_b64(pd.DataFrame())
     else:
         m_start  = pd.Timestamp(state.aia_start_date).replace(day=1)
         m_end    = (m_start + relativedelta(months=1)) - pd.Timedelta(days=1)
@@ -4995,7 +5019,6 @@ def _aia_ops_refresh(state):
         prev_t   = _INCENTIVE_TARGETS[_INCENTIVE_TARGETS["month"] == pm_start]
         if len(curr_t) == 0:
             state.aia_incentive_json = grid_payload_b64(pd.DataFrame())
-            state.aia_pods_json = grid_payload_b64(pd.DataFrame())
         else:
             aia_c = _rng(_AIA, "payment_date", m_start, m_end)
             va_c  = _rng(_VA,  "payment_date", m_start, m_end)
@@ -5039,23 +5062,12 @@ def _aia_ops_refresh(state):
                     seen.add(dn); out.append(_row(dn, None, None, "", ot))
                 return out
             inc_rows = []
-            # gm_is_cust: GM -> whether THEIR target is a customer count rather than
-            # revenue. gm_led_by: GM -> their SGM for THIS month (from led_by,
-            # blank/NaN if unassigned). Both kept separate from inc_rows so they
-            # don't leak into the Incentive Tracker's own columns -- the SGM Pods
-            # block below needs them to group correctly and know which raw number
-            # (Customers vs AIA+VA Revenue) each GM's Adjusted Target is measured against.
-            gm_is_cust = {}
-            gm_led_by = {}
             for _, tr in curr_t.iterrows():
                 gm        = tr["gm_combined"]
                 base_tgt  = int(tr["monthly_mrr_target"])
                 carry_fwd = bool(tr["is_gap_carry_forwarded"])
                 itype     = str(tr.get("incentive_type", "Revenue") or "Revenue")
                 is_cust   = itype.strip().lower().startswith("cust")   # target is a customer count
-                gm_is_cust[gm] = is_cust
-                led = tr.get("led_by")
-                gm_led_by[gm] = str(led).strip() if (pd.notna(led) and str(led).strip()) else None
                 cust_n    = int(_cust_c.get(gm, 0))
                 prev_tr   = prev_t[prev_t["gm_combined"] == gm]
                 prev_tgt  = int(prev_tr["monthly_mrr_target"].iloc[0]) if len(prev_tr) else 0
@@ -5154,57 +5166,6 @@ def _aia_ops_refresh(state):
                               "Combined MRR": "Combined MRR tip"})
             else:
                 state.aia_incentive_json = grid_payload_b64(pd.DataFrame())
-
-            # ── SGM Pods Ranking ──────────────────────────────────────
-            # Team-level rollup of the same per-GM numbers above, grouped by
-            # gm_led_by (THIS month's roster -- a GM who moved pods mid-year
-            # rolls up under wherever they're led_by now, automatically).
-            # Standalone table (not a filtered view of the GM/Incentive tables)
-            # per Rohan Sinha -- "like an IPL points table", ranked by
-            # Achievement %, high to low. Achievement % sums each member's
-            # correct numerator (Customers if their target is a customer count,
-            # AIA+VA Revenue if it's a revenue target -- see gm_is_cust above)
-            # over the pod's combined Adjusted Target, same metric each GM is
-            # actually measured against individually. A GM with no target this
-            # month just contributes 0. "Combined Revenue" is shown for context
-            # either way. Team display name comes from _POD_NAMES (keyed by the
-            # SGM's name); an SGM not yet in that lookup falls back to their
-            # own name as the team label.
-            if inc_rows:
-                _by_gm = {r["GM"]: r for r in inc_rows}
-                _pod_members = {}
-                for gm, led in gm_led_by.items():
-                    if led:
-                        _pod_members.setdefault(led, []).append(gm)
-                pod_rows = []
-                for lead, members in _pod_members.items():
-                    present = [m for m in members if m in _by_gm]
-                    rev  = sum(_by_gm[m]["AIA+VA Revenue"] for m in present)
-                    tgt  = sum(_by_gm[m]["Adjusted Target"] for m in present)
-                    cust = sum(_by_gm[m]["Customers"] for m in present)
-                    ach_num = sum(
-                        (_by_gm[m]["Customers"] if gm_is_cust.get(m) else _by_gm[m]["AIA+VA Revenue"])
-                        for m in present)
-                    ach  = (ach_num / tgt * 100) if tgt > 0 else 0
-                    others = sorted(m for m in members if m != lead)
-                    pod_rows.append({
-                        "Team": _POD_NAMES.get(lead, lead), "Pod Lead": lead, "GMs": len(members),
-                        "Combined Revenue": int(rev), "Adjusted Target": int(tgt),
-                        "Achievement %": f"{ach:.1f}%", "Customers": int(cust), "_ach": ach,
-                        "Team tip": "\n".join([f"{lead} (Lead)"] + others),
-                    })
-                if pod_rows:
-                    pod_df = (pd.DataFrame(pod_rows).sort_values("_ach", ascending=False)
-                              .reset_index(drop=True).drop(columns="_ach"))
-                    pod_df.insert(0, "Rank", range(1, len(pod_df) + 1))
-                    state.aia_pods_json = grid_payload_b64(
-                        pod_df, center_cols=["Rank", "GMs", "Achievement %"],
-                        heat_cols={"Achievement %": "green"}, autosize=True,
-                        no_sort=True, sortable=False, tip_cols={"Team": "Team tip"})
-                else:
-                    state.aia_pods_json = grid_payload_b64(pd.DataFrame())
-            else:
-                state.aia_pods_json = grid_payload_b64(pd.DataFrame())
 
 # ═══════════════════════════════════════════════════════════════════
 # PAGE 2 — CS & FINANCE
@@ -7366,7 +7327,7 @@ aia_ft_trend_fig = go.Figure()
 aia_channel_pie_json = ""
 aia_channel_filter = "All"; aia_channel_order = []; aia_filter_label = ""
 aia_channel_click = ""; aia_channel_click_last = ""
-aia_gm_json=""; aia_utm_json=""; aia_incentive_json=""; aia_pods_json=""; aia_ft_json=""; aia_pocgap_json=""
+aia_gm_json=""; aia_utm_json=""; aia_incentive_json=""; aia_ft_json=""; aia_pocgap_json=""
 aia_discard_df=pd.DataFrame(); aia_lost_df=pd.DataFrame(); aia_parked_df=pd.DataFrame()
 
 # Page 2
@@ -7506,10 +7467,12 @@ mkt_signup_tip = ("Marketing Page Signup Tracker\n"
                "• People who clicked Tally on the marketing page and signed up in the product.\n"
                "• Each row = the signup day. Counts keep rising as that group moves forward.\n"
                "• Signups = all external signups. Phone Verified = of those, phone verified.\n"
+               "• Invitation Shared = shared an invite link (Mixpanel). User Invited = invited a user by email (Mixpanel).\n"
+               "• Connector Downloaded = downloaded the Tally connector (Mixpanel).\n"
                "• Connector Signed In = their Tally connector has signed in.\n"
                "• Total Integrated = they have an active Tally integration.\n"
                "• Hover Total Integrated for each user's phone and email.\n"
-               "• Source: product user table, refreshed every 30 minutes (8am to 7pm IST).")
+               "• Source: product users mirrored hourly to Supabase + Mixpanel events (live), refreshed every 30 minutes (8am to 7pm IST).")
 self_ob_tip = ("WA Self Onboarding Tracker\n"
                "• Each row = the day a lead first messaged the WhatsApp bot.\n"
                "• Each column counts what that same group of leads did later, even if it took many days.\n"

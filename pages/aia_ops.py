@@ -101,15 +101,6 @@ Refunds
 |>
 
 <|part|class_name=chart-card|
-**SGM Pods Ranking**
-
-<|part|class_name=gridholder gridholder-aia_pods|
-<|{aia_pods_json}|text|mode=raw|>
-|>
-<iframe src="/grid/aia_pods" class="grid-frame" style="width:100%;height:260px;border:none;"></iframe>
-|>
-
-<|part|class_name=chart-card|
 **Unmapped Deals & Signups** <|ⓘ|text|hover_text={aia_pocgap_tip}|class_name=info-ico|>
 
 <|part|class_name=gridholder gridholder-aia_pocgap|
