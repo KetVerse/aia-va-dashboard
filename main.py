@@ -7185,7 +7185,7 @@ def _vaf_refresh(state):
         _cmon = _cl["billing_frequency"].astype(str).str.lower().str.strip() == "monthly"
         _cl["_amt"] = _cl["unit_price"].where(~_cmon, _cl["unit_price"] * _cterm)
     for _ccust, _attr in ((False, "vaf_collection_matrix_json"), (True, "vaf_collection_cust_json")):
-        _coll_df, _coll_heat, _coll_cw, _coll_tips = pd.DataFrame(), {}, {}, {}
+        _coll_df, _coll_heat, _coll_cw = pd.DataFrame(), {}, {}
         _cpaid = _cl[_cl["_cm"].notna()] if len(_cl) else _cl
         if len(_cpaid):
             _lo = min(_cpaid["_bm"].min(), _cpaid["_cm"].min())
@@ -7196,16 +7196,15 @@ def _vaf_refresh(state):
             _piv = (_cpaid.groupby(["_bm", "_cm"])[_vcol].agg(_fn)
                     .unstack("_cm").reindex(index=_full, columns=_full).fillna(0))
             _ctot = _cpaid.groupby("_cm")[_vcol].agg(_fn).reindex(_full, fill_value=0)
-            # Pending Collections: identical rule/numbers to the Revenue / Retention matrices
-            # (_pend: recurring, refunds + Churned / AM Parked excluded, by due month).
-            _cpend = []
-            for _l in _lab:
-                _ps = _pend[_pend["_m"] == _l] if len(_pend) else _pend
-                _cpend.append(0 if not len(_ps) else
-                              (int(_ps["record_id"].nunique()) if _ccust else
-                               int(round(pd.to_numeric(_ps["total_price"], errors="coerce").fillna(0).sum()))))
-            _same = [_piv.at[p, p] for p in _full]
-            _prev = [(_piv.at[p - 1, p] if (p - 1) in _piv.index else 0) for p in _full]
+            # Split each collection month by billing month: same month / earlier / later
+            # (later = collected in advance). Computed on the raw lines so Customers view
+            # counts distinct deals in each bucket.
+            def _bucket(mask):
+                return (_cpaid[mask].groupby("_cm")[_vcol].agg(_fn)
+                        .reindex(_full, fill_value=0).tolist())
+            _same = _bucket(_cpaid["_bm"] == _cpaid["_cm"])
+            _prev = _bucket(_cpaid["_bm"] < _cpaid["_cm"])
+            _adv  = _bucket(_cpaid["_bm"] > _cpaid["_cm"])
             _body = _piv.copy()
             _body.index = pd.Index(_lab, name="Billing Month")
             _body.columns = _lab
@@ -7214,16 +7213,11 @@ def _vaf_refresh(state):
                 ["Total Collected"] + list(_ctot.values),
                 ["Collected this month"] + _same,
                 ["Previous month collection"] + _prev,
-                ["Pending Collections"] + _cpend,
+                ["Accrued collection"] + _adv,
             ], columns=["Billing Month"] + _lab)
             _coll_df = pd.concat([_coll_df, _memo], ignore_index=True)
             for _c in _lab:
                 _coll_df[_c] = pd.to_numeric(_coll_df[_c]).round(0).astype(int)
-            _coll_tips = {}
-            for _c in _lab:
-                _coll_df[_c + " tip"] = [_pend_tips.get(_c, "") if v == "Pending Collections" else ""
-                                         for v in _coll_df["Billing Month"]]
-                _coll_tips[_c] = _c + " tip"
             _coll_heat = {c: "green" for c in _lab}
             _coll_cw = {"Billing Month": 185}
             for _c in _lab:
@@ -7231,8 +7225,7 @@ def _vaf_refresh(state):
         setattr(state, _attr, (grid_payload_b64(
             _coll_df, total_id_col="Billing Month", blank_zeros=True, no_sort=True, sortable=False,
             center_all=True, autosize=True, heat_cols=_coll_heat,
-            row_heat_cols={"Pending Collections": "amber"}, heat_by_row=True,
-            total_inline=True, tip_cols=_coll_tips, col_w=_coll_cw)
+            heat_by_row=True, total_inline=True, col_w=_coll_cw)
             if len(_coll_df) else grid_payload_b64(pd.DataFrame())))
 
     # TAT Tracker — turnaround through the renewal journey (below the retention matrix).
@@ -7464,8 +7457,8 @@ vaf_collection_tip = ("Revenue Collection Matrix\n"
                       "• Toggle: Amount (₹) or Customers (distinct deals)\n"
                       "• Total Collected: all collections in that month\n"
                       "• Collected this month: billed and collected in the same month\n"
-                      "• Previous month collection: billed last month, collected this month\n"
-                      "• Pending Collections: renewal cash due that month but not collected, same as the Revenue and Retention matrices (one-time, churned & AM-parked excluded)\n"
+                      "• Previous month collection: billed in earlier months, collected this month\n"
+                      "• Accrued collection: billed in later months, collected in advance this month\n"
                       "• Refunded line items excluded")
 
 # Page 3
