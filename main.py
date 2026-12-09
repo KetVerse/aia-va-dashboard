@@ -2640,7 +2640,7 @@ def _self_ob_cohort_render(sessions_df, tally_df, view="Total"):
 # later column follows that same group forward to today.
 #   Signups             all external signups (internal/test emails removed)
 #   Phone Verified      of those, phone number verified
-#   Invitation Shared   Mixpanel "Invitation Share Initiated" (first time, per user)
+#   Invitation Copied   Mixpanel "Invitation Share Initiated" (first time, per user)
 #   User Invited        Mixpanel "User Invited" (first time, per user)
 #   Connector Downloaded Mixpanel "Tally Connector Downloaded" (first time, per user)
 #   Connector Signed In Mixpanel "Tally Connector Logged In" (= prod UserAccessKey
@@ -2726,14 +2726,14 @@ def _mkt_signup_render(df, view="Total"):
         i_cell = (i_cell[0], i_cell[1], a["tip"])
         if pct_view:
             r["Signup→Phone"]         = _cell(a["p"], a["s"])
-            r["Signup→Invite Shared"] = _cell(a["v"], a["s"])
+            r["Signup→Invite Copied"] = _cell(a["v"], a["s"])
             r["Signup→Invited"]       = _cell(a["u"], a["s"])
             r["Signup→Downloaded"]    = _cell(a["d"], a["s"])
             r["Signup→Connector"]     = _cell(a["c"], a["s"])
             r["Signup→Integrated"]    = i_cell
         else:
             r["Phone Verified"]       = _cell(a["p"], a["s"])
-            r["Invitation Shared"]    = _cell(a["v"], a["s"])
+            r["Invitation Copied"]    = _cell(a["v"], a["s"])
             r["User Invited"]         = _cell(a["u"], a["s"])
             r["Connector Downloaded"] = _cell(a["d"], a["s"])
             r["Connector Signed In"]  = _cell(a["c"], a["s"])
@@ -7467,7 +7467,7 @@ mkt_signup_tip = ("Marketing Page Signup Tracker\n"
                "• People who clicked Tally on the marketing page and signed up in the product.\n"
                "• Each row = the signup day. Counts keep rising as that group moves forward.\n"
                "• Signups = all external signups. Phone Verified = of those, phone verified.\n"
-               "• Invitation Shared = shared an invite link (Mixpanel). User Invited = invited a user by email (Mixpanel).\n"
+               "• Invitation Copied = copied the invite link (Mixpanel). User Invited = invited a user by email (Mixpanel).\n"
                "• Connector Downloaded = downloaded the Tally connector (Mixpanel).\n"
                "• Connector Signed In = their Tally connector has signed in.\n"
                "• Total Integrated = they have an active Tally integration.\n"
