@@ -1646,6 +1646,32 @@ _PAGE_CACHE_LOCK = threading.Lock()
 _PAGE_CACHE_MAX = 12          # distinct filter combinations remembered per page
 _PAGE_UNCACHEABLE_WARNED = set()
 
+try:
+    import gevent as _gevent
+except ImportError:           # local runs without the gevent server
+    _gevent = None
+
+def _acquire_coop(lock, timeout=300):
+    """Take `lock` without stalling the server.
+    Taipy serves requests as gevent greenlets on the main thread. A page build
+    holding one of these locks writes to the session state (see _RecState), and
+    each write pushes a websocket message; that send can park the greenlet until
+    the client drains its socket. If another greenlet then does a plain blocking
+    acquire on the same lock, the whole event loop freezes, so the holder never
+    resumes and every request times out (seen 9 Dec 2026: three people opening
+    the dashboard together right after a deploy, 502 until restart). So on the
+    main thread we poll and gevent.sleep between tries, which keeps the loop
+    running and lets the holder finish. Background threads block normally.
+    Returns False if the lock is not free within `timeout` seconds."""
+    if _gevent is not None and threading.current_thread() is threading.main_thread():
+        deadline = _time.monotonic() + timeout
+        while not lock.acquire(blocking=False):
+            if _time.monotonic() > deadline:
+                return False
+            _gevent.sleep(0.05)
+        return True
+    return lock.acquire(timeout=timeout)
+
 class _RecState:
     """Wraps a session's state during a build: forwards reads/writes to it while
     recording the first-read value of each var (inputs) and every write (outputs)."""
@@ -1702,8 +1728,12 @@ def _single_flight(fn):
     cache check, instead of repeating the same heavy build in parallel."""
     lock = threading.RLock()
     def wrapper(*a, **k):
-        with lock:
+        if not _acquire_coop(lock):
+            raise RuntimeError(f"{fn.__name__}: build lock not released in time")
+        try:
             return fn(*a, **k)
+        finally:
+            lock.release()
     wrapper.__name__ = fn.__name__
     return wrapper
 
@@ -1718,7 +1748,10 @@ def _shared_build(page_key):
                 with _perf(f"shared build HIT: {page_key}"):
                     _apply_cached(state, hit)
                 return
-            with _PAGE_LOCKS.setdefault(page_key, threading.Lock()):
+            lock = _PAGE_LOCKS.setdefault(page_key, threading.Lock())
+            if not _acquire_coop(lock):
+                raise RuntimeError(f"page '{page_key}': build lock not released in time")
+            try:
                 hit = _cache_lookup(page_key, state, ver, day)   # built while we waited?
                 if hit is not None:
                     with _perf(f"shared build HIT (after wait): {page_key}"):
@@ -1743,6 +1776,8 @@ def _shared_build(page_key):
                     lst[:] = [e for e in lst if e["ver"] >= _DATA_VERSION]   # drop pages of superseded data
                     lst.append(entry)
                     del lst[:-_PAGE_CACHE_MAX]
+            finally:
+                lock.release()
         wrapper.__name__ = fn.__name__
         wrapper.__wrapped__ = fn
         return wrapper
