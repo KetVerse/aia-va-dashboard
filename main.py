@@ -304,6 +304,23 @@ _SNAPSHOT_SCRIPT = """
 </script>
 """
 
+# Revenue Collection Matrix: Amount | Customers switch. Pure client-side: both grids are
+# already on the page (gridholder-vaf_collection / -vaf_collection_cust), so a click just
+# repoints the iframe at the other one. No server round-trip.
+_COLL_TOGGLE_SCRIPT = """
+<script id="coll-toggle">
+(function(){
+  document.addEventListener("click", function(e){
+    var b = e.target.closest ? e.target.closest(".coll-tog span[data-v]") : null;
+    if(!b) return;
+    var f = document.getElementById("vaf-coll-frame");
+    if(f && f.getAttribute("src") !== "/grid/" + b.dataset.v) f.setAttribute("src", "/grid/" + b.dataset.v);
+    b.parentNode.querySelectorAll("span").forEach(function(s){ s.classList.toggle("on", s === b); });
+  });
+})();
+</script>
+"""
+
 # Adds a small "⧉" copy button to the top-right of every grid chart-card (the
 # white title area, above the table — so it never overlaps the sticky header).
 # The button appears only on card hover. On click it reads the grid iframe
@@ -636,7 +653,7 @@ def _inject_zoom_lock(resp):
                 resp.set_data(html.replace(
                     "</body>",
                     _ZOOM_LOCK_SCRIPT + _PAGE_NAV_SCRIPT + _MULTISELECT_SCRIPT
-                    + _SNAPSHOT_SCRIPT + _COPYBTN_SCRIPT + _DATERANGE_SCRIPT
+                    + _SNAPSHOT_SCRIPT + _COPYBTN_SCRIPT + _COLL_TOGGLE_SCRIPT + _DATERANGE_SCRIPT
                     + _CHART_KEYS_SCRIPT + _DC_LEGEND_SCRIPT + _DSIG_SCRIPT
                     + _SPARK_TIP_SCRIPT + "</body>"))
                 resp.headers["Content-Length"] = str(len(resp.get_data()))
@@ -7153,6 +7170,71 @@ def _vaf_refresh(state):
                                        heat_by_row=True, total_inline=True, tip_cols=_tip_cols, col_w=_mx_cw)
                                        if len(_vret) else grid_payload_b64(pd.DataFrame()))
 
+    # Revenue Collection Matrix — billing month × collection month pivot of ₹ collected.
+    # Uses the FILTERED line items (li) so it respects the page's deal/line-item/rectype filters.
+    # Both views are built here; the card's Amount | Customers switch is client-side
+    # (see _COLL_TOGGLE_SCRIPT) and only swaps which grid the iframe shows.
+    _cl = pd.DataFrame()
+    if len(li) > 0 and "refund_given" in li.columns:
+        _cl = li[li["refund_given"].ne(True) & li["billing_start_date"].notna()].copy()
+        _cl["_bm"] = _cl["billing_start_date"].dt.to_period("M")
+        _cl["_cm"] = _cl["date_paid"].dt.to_period("M")
+        # Same rule as the Revenue Matrix: monthly billing stores a per-month unit_price,
+        # so the cash collected for the line = unit_price x term; other frequencies are the full amount.
+        _cterm = _cl["term"].fillna(1).where(_cl["term"].fillna(1) > 0, 1)
+        _cmon = _cl["billing_frequency"].astype(str).str.lower().str.strip() == "monthly"
+        _cl["_amt"] = _cl["unit_price"].where(~_cmon, _cl["unit_price"] * _cterm)
+    for _ccust, _attr in ((False, "vaf_collection_matrix_json"), (True, "vaf_collection_cust_json")):
+        _coll_df, _coll_heat, _coll_cw, _coll_tips = pd.DataFrame(), {}, {}, {}
+        _cpaid = _cl[_cl["_cm"].notna()] if len(_cl) else _cl
+        if len(_cpaid):
+            _lo = min(_cpaid["_bm"].min(), _cpaid["_cm"].min())
+            _hi = max(_cpaid["_bm"].max(), _cpaid["_cm"].max(), _cur_per)
+            _full = pd.period_range(_lo, _hi, freq="M")
+            _lab = [p.strftime("%b %y") for p in _full]
+            _vcol, _fn = ("record_id", "nunique") if _ccust else ("_amt", "sum")
+            _piv = (_cpaid.groupby(["_bm", "_cm"])[_vcol].agg(_fn)
+                    .unstack("_cm").reindex(index=_full, columns=_full).fillna(0))
+            _ctot = _cpaid.groupby("_cm")[_vcol].agg(_fn).reindex(_full, fill_value=0)
+            # Pending Collections: identical rule/numbers to the Revenue / Retention matrices
+            # (_pend: recurring, refunds + Churned / AM Parked excluded, by due month).
+            _cpend = []
+            for _l in _lab:
+                _ps = _pend[_pend["_m"] == _l] if len(_pend) else _pend
+                _cpend.append(0 if not len(_ps) else
+                              (int(_ps["record_id"].nunique()) if _ccust else
+                               int(round(pd.to_numeric(_ps["total_price"], errors="coerce").fillna(0).sum()))))
+            _same = [_piv.at[p, p] for p in _full]
+            _prev = [(_piv.at[p - 1, p] if (p - 1) in _piv.index else 0) for p in _full]
+            _body = _piv.copy()
+            _body.index = pd.Index(_lab, name="Billing Month")
+            _body.columns = _lab
+            _coll_df = _body.reset_index()
+            _memo = pd.DataFrame([
+                ["Total Collected"] + list(_ctot.values),
+                ["Collected this month"] + _same,
+                ["Previous month collection"] + _prev,
+                ["Pending Collections"] + _cpend,
+            ], columns=["Billing Month"] + _lab)
+            _coll_df = pd.concat([_coll_df, _memo], ignore_index=True)
+            for _c in _lab:
+                _coll_df[_c] = pd.to_numeric(_coll_df[_c]).round(0).astype(int)
+            _coll_tips = {}
+            for _c in _lab:
+                _coll_df[_c + " tip"] = [_pend_tips.get(_c, "") if v == "Pending Collections" else ""
+                                         for v in _coll_df["Billing Month"]]
+                _coll_tips[_c] = _c + " tip"
+            _coll_heat = {c: "green" for c in _lab}
+            _coll_cw = {"Billing Month": 185}
+            for _c in _lab:
+                _coll_cw[_c] = 120
+        setattr(state, _attr, (grid_payload_b64(
+            _coll_df, total_id_col="Billing Month", blank_zeros=True, no_sort=True, sortable=False,
+            center_all=True, autosize=True, heat_cols=_coll_heat,
+            row_heat_cols={"Pending Collections": "amber"}, heat_by_row=True,
+            total_inline=True, tip_cols=_coll_tips, col_w=_coll_cw)
+            if len(_coll_df) else grid_payload_b64(pd.DataFrame())))
+
     # TAT Tracker — turnaround through the renewal journey (below the retention matrix).
     # Build the base once, then render through _tat_refresh so its own filter row works.
     _tat_df, _tat_m1, _tat_m2 = _tat_build()
@@ -7376,6 +7458,15 @@ vaf_ret_tip = ("Customer Retention Matrix\n"
                "• Cohort Spread: Based on recurring + one-time customers\n"
                "• Total Recurring: Sum of recurring + one-time customers\n"
                "• Pending Collections: Customers with a renewal due but not paid, counted each uncollected billing month up to now (one-time, churned & AM-parked excluded)")
+vaf_collection_tip = ("Revenue Collection Matrix\n"
+                      "• Rows: billing month\n"
+                      "• Columns: month the payment was collected\n"
+                      "• Toggle: Amount (₹) or Customers (distinct deals)\n"
+                      "• Total Collected: all collections in that month\n"
+                      "• Collected this month: billed and collected in the same month\n"
+                      "• Previous month collection: billed last month, collected this month\n"
+                      "• Pending Collections: renewal cash due that month but not collected, same as the Revenue and Retention matrices (one-time, churned & AM-parked excluded)\n"
+                      "• Refunded line items excluded")
 
 # Page 3
 mkt_start_date = date(2020,1,1); mkt_end_date = _today   # no date filter on Marketing page (all-time)
@@ -7507,7 +7598,7 @@ vaf_line_item_list = (sorted(_VA_LI["line_item_name"].dropna().unique().tolist()
                       if "line_item_name" in _VA_LI.columns else [])
 vaf_selected_deal=[]; vaf_selected_line_item=[]; vaf_selected_rectype=[]
 vaf_kpi_active=0; vaf_kpi_refunds=0; vaf_kpi_revenue="₹0"; vaf_kpi_revenue_exact="₹0"; vaf_kpi_mrr="₹0"; vaf_kpi_mrr_exact="₹0"; vaf_kpi_due_14d=0
-vaf_revenue_matrix_json=""; vaf_retention_matrix_json=""
+vaf_revenue_matrix_json=""; vaf_retention_matrix_json=""; vaf_collection_matrix_json=""; vaf_collection_cust_json=""
 vaf_revenue_trend_df=pd.DataFrame(); vaf_renewal_json=""
 vaf_parked_json=""; vaf_churned_json=""
 vaf_tat_json=""; vaf_tat_tip=""
@@ -7630,7 +7721,6 @@ def on_va_filter_change(state):
 def on_vaf_filter_change(state):
     with _perf("filter: VA Finance"):
         _vaf_refresh(state); _sync_ms(state)
-
 # Single-box date-range pickers (AIA/VA Ops): split the [start, end] list back into
 # the existing start/end vars, mirror to the linked page's picker, then reuse the
 # existing filter-change flow so nothing downstream needs to know about the range.

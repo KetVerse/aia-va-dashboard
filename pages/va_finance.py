@@ -74,6 +74,18 @@ Due ±14 Days
 |>
 
 <|part|class_name=chart-card|
+**Revenue Collection Matrix** <|ⓘ|text|hover_text={vaf_collection_tip}|class_name=info-ico|> <span class="coll-tog"><span data-v="vaf_collection" class="on">Amount</span><span data-v="vaf_collection_cust">Customers</span></span>
+
+<|part|class_name=gridholder gridholder-vaf_collection|
+<|{vaf_collection_matrix_json}|text|mode=raw|>
+|>
+<|part|class_name=gridholder gridholder-vaf_collection_cust|
+<|{vaf_collection_cust_json}|text|mode=raw|>
+|>
+<iframe id="vaf-coll-frame" src="/grid/vaf_collection" class="grid-frame" style="width:100%;height:480px;border:none;"></iframe>
+|>
+
+<|part|class_name=chart-card|
 **TAT Tracker** <|ⓘ|text|hover_text={vaf_tat_tip}|class_name=info-ico|>
 
 <|part|class_name=gridholder gridholder-vaf_tat|

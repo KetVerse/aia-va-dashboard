@@ -549,6 +549,13 @@ table.taipy-table thead tr th,
 }
 .msc-optlabel { color: #1a3a6b !important; font-size: 13px !important; }
 
+/* Amount | Customers switch on the Revenue Collection Matrix card */
+.coll-tog { display: inline-flex; margin-left: 14px; vertical-align: middle;
+    border: 1px solid #1a3a6b; border-radius: 6px; overflow: hidden; }
+.coll-tog span { padding: 3px 12px; font-size: 12px; font-weight: 600; color: #1a3a6b;
+    background: #fff; cursor: pointer; user-select: none; }
+.coll-tog span.on { background: #1a3a6b; color: #fff; }
+
 /* inline ⓘ info icon next to a chart title (MUI tooltip supplied via hover_text) */
 .info-ico, .info-ico * {
     display: inline !important;
