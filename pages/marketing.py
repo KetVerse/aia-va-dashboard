@@ -57,6 +57,15 @@ MARKETING_PAGE = """
 |>
 
 <|part|class_name=chart-card|
+**Nurture Funnel Tracker** <|ⓘ|text|hover_text={nurture_tip}|class_name=info-ico|>  *(view follows the nav-bar View dropdown)*
+
+<|part|class_name=gridholder gridholder-nurture|
+<|{nurture_json}|text|mode=raw|>
+|>
+<iframe src="/grid/nurture" class="grid-frame" style="width:100%;height:170px;border:none;"></iframe>
+|>
+
+<|part|class_name=chart-card|
 **Instant Demo Funnel Tracker** <|ⓘ|text|hover_text={instant_demo_tip}|class_name=info-ico|>  *(view follows the nav-bar View dropdown)*
 
 <|part|class_name=gridholder gridholder-instant_demo|
