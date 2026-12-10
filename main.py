@@ -3499,6 +3499,34 @@ _INSTANT_DEMO_LEADS = _load_instant_demo_funnel()
 
 _AIA    = _prep_aia(_RAW_AIA)
 _VA     = _prep_va(_RAW_VA)
+
+# ── AiA Enterprise pipeline (Neon aia_ent_live, fed by HS Neon Integrations) ──
+# One row per deal; deal_stage = HubSpot stage label; one *_date column per stage
+# (date the deal entered that stage, naive IST like aia_live). Loaded separately
+# from _load_all so a hiccup here never blanks the other pages.
+_ENT_STAGE_DATE_COLS = ["ytro_date","dnp_date","cbr_date","first_call_date","disc_scheduled_date",
+                        "disc_done_date","feasibility_date","ft_start_date","trg_done_date",
+                        "value_msg_date","eng_timeline_date","quotation_date","payment_date",
+                        "implementation_date","golive_date","out_of_scope_date","parked_date",
+                        "discard_date","closed_lost_date"]
+def _load_ent():
+    try:
+        df = _q(NEON_URL, "SELECT * FROM public.aia_ent_live WHERE is_deleted IS NULL")
+        print(f"[OK] ENT:{len(df)}")
+        return df
+    except Exception as ex:
+        print(f"[WARN] aia_ent_live load failed: {ex} -- Enterprise table will be empty")
+        return pd.DataFrame(columns=["record_id","deal_name","deal_stage","deal_owner","deal_source",
+                                     "create_date"] + _ENT_STAGE_DATE_COLS)
+
+def _prep_ent(df):
+    df = df.copy()
+    df = _dates(df, ["create_date"] + _ENT_STAGE_DATE_COLS)
+    df["deal_owner"] = df["deal_owner"].fillna("Unassigned").astype(str).str.strip().replace("", "Unassigned")
+    df["deal_stage"] = df["deal_stage"].fillna("").astype(str).str.strip()
+    return df
+
+_ENT = _prep_ent(_load_ent())
 _AIA_LI, _VA_LI = _prep_li(_RAW_LI)
 _INCENTIVE_TARGETS = _RAW_INC.copy()
 if "month" in _INCENTIVE_TARGETS.columns:
@@ -3671,6 +3699,21 @@ def _build_real_dates():
 _REAL_DATES = _build_real_dates()
 
 
+# Self-onboarding split (Rohan, 10 Dec 2026). GMs are not asked to call a new signup in
+# its first 24 hours, so an account whose first successful integration lands within 24h
+# of signup counts as "Self onboarded"; anything later is "GM assisted". The split only
+# applies to signups from _SO_SPLIT_START (IST); earlier leads are not split and keep
+# counting as GM assisted, exactly as before.
+_SO_SPLIT_START = pd.Timestamp("2026-12-10")
+_SO_WINDOW = pd.Timedelta(hours=24)
+
+def _so_split_txt(total, so):
+    """'GM assisted 3 · Self onboarded 7' for hover text (total = overall count)."""
+    return f"GM assisted {int(total) - int(so)} · Self onboarded {int(so)}"
+
+_SO_NOTE = (f"Self onboarded = first integration within 24h of signup (signups from "
+            f"{_SO_SPLIT_START.strftime('%d %b %Y')}; earlier leads count as GM assisted).")
+
 def _load_integ_funnel():
     """Onboarding funnel (aia_onboarding_funnel — internal + karboncard/korefi already
     excluded). Returns [acct, day] (day = IST date) — ONE row per ACCOUNT at its
@@ -3681,17 +3724,24 @@ def _load_integ_funnel():
     account's first-ever integration so the FT trend counts each firm once."""
     try:
         d = _q(SUPABASE_URL,
-               "SELECT account_id::text AS acct, MIN(first_integration_success_at) AS ts "
+               "SELECT account_id::text AS acct, MIN(first_integration_success_at) AS ts, "
+               "MIN(signed_up_at) AS su "
                "FROM public.aia_onboarding_funnel WHERE first_integration_success_at IS NOT NULL "
                "AND account_id IS NOT NULL GROUP BY account_id")
     except Exception as ex:
         print(f"[WARN] integ_funnel load failed: {ex}")
-        return pd.DataFrame(columns=["acct", "day"])
+        return pd.DataFrame(columns=["acct", "day", "so"])
     if d is None or len(d) == 0:
-        return pd.DataFrame(columns=["acct", "day"])
-    day = (pd.to_datetime(d["ts"], errors="coerce", utc=True)
-             .dt.tz_convert("Asia/Kolkata").dt.tz_localize(None).dt.normalize())
-    return pd.DataFrame({"acct": d["acct"].astype(str), "day": day}).dropna(subset=["day"])
+        return pd.DataFrame(columns=["acct", "day", "so"])
+    def _ist(col):
+        return (pd.to_datetime(d[col], errors="coerce", utc=True)
+                  .dt.tz_convert("Asia/Kolkata").dt.tz_localize(None))
+    ts, su = _ist("ts"), _ist("su")
+    # so = Self onboarded: first successful integration within 24h of signup, for
+    # signups on/after _SO_SPLIT_START. Earlier signups are not split (so = False).
+    so = su.notna() & (su >= _SO_SPLIT_START) & ((ts - su) <= _SO_WINDOW)
+    return (pd.DataFrame({"acct": d["acct"].astype(str), "day": ts.dt.normalize(), "so": so})
+              .dropna(subset=["day"]))
 
 
 _INTEG_FUNNEL = _load_integ_funnel()
@@ -3878,7 +3928,7 @@ def _reload_data():
     lookups. Used by the scheduled auto-refresh so the dashboard shows fresh
     data without a restart."""
     global _RAW_AIA, _RAW_VA, _RAW_LI, _RAW_INC, _RAW_MKT, _RAW_UPL, _RAW_SYN, _RAW_ACT
-    global _AIA, _VA, _AIA_LI, _VA_LI, _INCENTIVE_TARGETS, _MKT, _UPL, _SYN, _ACT_EVENTS, _DVIEW_EVENTS
+    global _AIA, _VA, _AIA_LI, _VA_LI, _INCENTIVE_TARGETS, _MKT, _UPL, _SYN, _ACT_EVENTS, _DVIEW_EVENTS, _ENT
     global _EMAIL_ACCT, _ACTIVE_WEEKS, _ACTIVE_WEEKS_UPL, _ACTIVE_WEEKS_SYN, _ACTIVE_WEEKS_EV, _ACCT_DATES, _REAL_DATES, _INTEG_FUNNEL, _ONBOARD_DATES, _ACCT_PHONE, _CONTACT_ID, _INTERNAL_ACCTS, _BILLING_END, _LAST_SYNC, _ACCT_BY_EMAIL, _CBILL, _DB_EVENTS
     global _RAW_GA, _RAW_CONV, _RAW_CONTACTS, _GA, _CONV, _CONTACTS, _FT_HEALTH_DF, _POCGAP_DF, _aiaBOT, _GM_SLOTS, _WA_LOG, _CLICKS
     global _SELF_OB_SESSIONS, _TALLY_CONNECTED, _WA_AGENT_REPLY_LEADS, _INSTANT_DEMO_LEADS, _DATA_VERSION, _MKT_SIGNUPS
@@ -3898,6 +3948,7 @@ def _reload_data():
     _INSTANT_DEMO_LEADS = _load_instant_demo_funnel()
     _AIA = _prep_aia(_RAW_AIA)
     _VA  = _prep_va(_RAW_VA)
+    _ENT = _prep_ent(_load_ent())
     _AIA_LI, _VA_LI = _prep_li(_RAW_LI)
     _INCENTIVE_TARGETS = _RAW_INC.copy()
     if "month" in _INCENTIVE_TARGETS.columns:
@@ -4674,6 +4725,85 @@ def _apply_pocgap_filter(state):
         link_cols={"Deal / Signup Email": ("__link_url", "")})
 
 
+# ── AiA Enterprise: GM x stage-group table ─────────────────────────────────
+# Stage groups agreed with Rohan (09 Dec 2026). Each entry: (HubSpot stage label
+# as written by the n8n Enterprise Mapping node, short label for tooltips, the
+# aia_ent_live date column for "entered this stage").
+_ENT_GROUPS = [
+    # YTRO is dated on create_date (a deal is in YTRO from the moment it exists),
+    # not ytro_date: the Nov deals were all moved into this pipeline on 02 Dec, so
+    # their ytro_date is 02 Dec and would make Prospecting count every deal that day.
+    ("Prospecting", [("YTRO", "YTRO", "create_date"),
+                     ("DNP", "DNP", "dnp_date"),
+                     ("CBR", "CBR", "cbr_date")]),
+    ("Discovery",   [("First Call Done", "First Call Done", "first_call_date"),
+                     ("Discovery Call Scheduled", "Disc. Call Scheduled", "disc_scheduled_date"),
+                     ("Discovery Done", "Discovery Done", "disc_done_date"),
+                     ("Product feasibility checked", "Feasibility Checked", "feasibility_date")]),
+    ("Evaluation",  [("Product Trial Started", "Trial Started", "ft_start_date"),
+                     ("Product training Completed", "Training Completed", "trg_done_date"),
+                     ("Value message Sent", "Value Msg Sent", "value_msg_date"),
+                     ("Engineering Timeline Approved", "Eng Timeline Approved", "eng_timeline_date")]),
+    ("Proposal",    [("Quotation Sent", "Quotation Sent", "quotation_date")]),
+    ("Won",         [("First payment received", "First Payment", "payment_date"),
+                     ("Implementation Started", "Implementation Started", "implementation_date"),
+                     ("Go-live and handover Completed", "Go-live Done", "golive_date")]),
+    ("Lost",        [("Out of Scope", "Out of Scope", "out_of_scope_date"),
+                     ("Closed Lost", "Closed Lost", "closed_lost_date"),
+                     ("Parked", "Parked", "parked_date"),
+                     ("Discard", "Discard", "discard_date")]),
+]
+_ENT_GROUP_NAMES = [g for g, _ in _ENT_GROUPS]
+
+def _ent_grid(df, s, e):
+    """Enterprise GM x stage-group grid, everything dated on the top date filter:
+    Leads = deals created in [s, e] (same rule as the GM Performance Leads column);
+    each group column = deals that ENTERED any stage of that group in [s, e]
+    (HubSpot "Date entered <stage>"), so a deal that moved DNP -> CBR in the range
+    shows in Prospecting once, and a deal that later reached Discovery shows in
+    both groups. Each group cell carries a tooltip with the per-stage split."""
+    if df is None or len(df) == 0:
+        return grid_payload_b64(pd.DataFrame())
+    rows = []
+    tip_keys = {g: f"__tip{g}" for g in _ENT_GROUP_NAMES}
+    stage_tot = {g: {short: 0 for _, short, _ in st} for g, st in _ENT_GROUPS}
+    for owner in sorted(df["deal_owner"].unique()):
+        o = df[df["deal_owner"] == owner]
+        rd = {"GM": owner, "Leads": _rng(o, "create_date", s, e)["record_id"].nunique()}
+        for g, stages in _ENT_GROUPS:
+            parts = []; ids = set()
+            for _label, short, col in stages:
+                hit = _rng(o, col, s, e)["record_id"]
+                n = hit.nunique(); ids.update(hit.tolist())
+                stage_tot[g][short] += n
+                if n: parts.append(f"{short} {n}")
+            rd[g] = len(ids)
+            rd[tip_keys[g]] = " · ".join(parts)
+        if any(rd[k] for k in ["Leads"] + _ENT_GROUP_NAMES):
+            rows.append(rd)
+    gm = pd.DataFrame(rows, columns=["GM", "Leads"] + _ENT_GROUP_NAMES + list(tip_keys.values()))
+    if len(gm):
+        tot = gm.select_dtypes("number").sum().to_dict(); tot["GM"] = "Total"
+        for g in _ENT_GROUP_NAMES:
+            tot[tip_keys[g]] = " · ".join(f"{k} {v}" for k, v in stage_tot[g].items() if v)
+        gm = pd.concat([gm, pd.DataFrame([tot])], ignore_index=True)
+    # Header shows the group name plus its HubSpot stages in brackets underneath, so
+    # nobody has to guess what "Lost" or "Prospecting" contains. (Header cells render
+    # as HTML; the sub-line wraps and is small / normal-case.)
+    def _hdr(g, st):
+        sub = ", ".join(short for _, short, _ in st)
+        return (f'{g}<span style="display:block;white-space:normal;font-weight:400;'
+                f'text-transform:none;letter-spacing:0;font-size:10px;line-height:1.25;'
+                f'opacity:.9">({sub})</span>')
+    disp = {g: _hdr(g, st) for g, st in _ENT_GROUPS}
+    htips = {disp[g]: "Stages: " + ", ".join(short for _, short, _ in st) + ". Hover a cell for the split."
+             for g, st in _ENT_GROUPS}
+    htips["Leads"] = "Enterprise deals created in the date range"
+    gm = gm.rename(columns=disp)
+    return grid_payload_b64(gm, "GM", sort_default_col="Leads", fixed=True, blank_zeros=True,
+                            autosize=True, header_tips=htips,
+                            tip_cols={disp[g]: k for g, k in tip_keys.items()})
+
 @_shared_build("aia_ops")
 def _aia_ops_refresh(state):
     s = pd.Timestamp(state.aia_start_date)
@@ -4725,9 +4855,19 @@ def _aia_ops_refresh(state):
         _fn = _fn[(_fn["day"] >= s) & (_fn["day"] <= e_cap)].copy()
         _fn["_act"] = _fn["acct"].map(_ft_activated_acct)
     else:
-        _fn = pd.DataFrame(columns=["day", "acct", "_act"])
+        _fn = pd.DataFrame(columns=["day", "acct", "so", "_act"])
     state.aia_kpi_ft_started   = len(_fn)
     state.aia_kpi_ft_activated = int(_fn["_act"].sum()) if len(_fn) else 0
+    # Hover split (overall count stays on the card): GM assisted vs Self onboarded.
+    _so_n  = int(_fn["so"].astype(bool).sum()) if len(_fn) else 0
+    _so_ac = int((_fn["so"].astype(bool) & _fn["_act"].astype(bool)).sum()) if len(_fn) else 0
+    state.aia_kpi_ft_started_tip = (
+        "Accounts with a first-ever successful product integration in the selected period "
+        "(not the HubSpot FT-start-date field). "
+        + _so_split_txt(state.aia_kpi_ft_started, _so_n) + ". " + _SO_NOTE)
+    state.aia_kpi_ft_activated_tip = (
+        "Of those FT Started accounts, the ones with 2+ real-usage days (green/amber) in the last 28. "
+        + _so_split_txt(state.aia_kpi_ft_activated, _so_ac) + ". " + _SO_NOTE)
     pd_                       = _rng(df,"payment_date",s,e)
     _aia_paid_n               = pd_[pd_["module_type"]=="AIA Paid"]["record_id"].nunique()
     _gst_paid_n               = pd_[pd_["module_type"]=="GST Paid"]["record_id"].nunique()
@@ -4798,8 +4938,13 @@ def _aia_ops_refresh(state):
         _fta_d = (_fn[_fn["_act"]].groupby("day").size().reset_index(name="Activated")
                   .rename(columns={"day": "date"})
                   if _fn["_act"].any() else pd.DataFrame(columns=["date", "Activated"]))
+        # Self onboarded portion of each day's FT Started (darker bar drawn over it).
+        _fso_d = (_fn[_fn["so"].astype(bool)].groupby("day").size().reset_index(name="SO")
+                  .rename(columns={"day": "date"})
+                  if _fn["so"].astype(bool).any() else pd.DataFrame(columns=["date", "SO"]))
     else:
         _ft_d = pd.DataFrame(columns=["date", "FT"]); _fta_d = pd.DataFrame(columns=["date", "Activated"])
+        _fso_d = pd.DataFrame(columns=["date", "SO"])
     # FT Started per day (deal-based, by ft_start_date) — orange line.
     _fts = _rng(df, "ft_start_date", s, e_cap).copy()
     if len(_fts):
@@ -4809,8 +4954,8 @@ def _aia_ops_refresh(state):
         _fts_d = pd.DataFrame(columns=["date", "FTStart"])
     ftt = (trend[["date", "date_label"]].merge(daily_leads, on="date", how="left")
            .merge(_ft_d, on="date", how="left").merge(_fta_d, on="date", how="left")
-           .merge(_fts_d, on="date", how="left").fillna(0))
-    ftt[["Leads", "FT", "Activated", "FTStart"]] = ftt[["Leads", "FT", "Activated", "FTStart"]].astype(int)
+           .merge(_fts_d, on="date", how="left").merge(_fso_d, on="date", how="left").fillna(0))
+    ftt[["Leads", "FT", "Activated", "FTStart", "SO"]] = ftt[["Leads", "FT", "Activated", "FTStart", "SO"]].astype(int)
     # Single axis: New Integrations as teal bars, Activated as a navy line. Total Leads
     # (deals created) is shown as a grey number ABOVE each bar (context only, not
     # plotted) so lead volume never dwarfs the small integration/activated counts.
@@ -4839,6 +4984,20 @@ def _aia_ops_refresh(state):
                   marker_line_width=0, legendrank=1, yaxis="y2", cliponaxis=False,
                   text=[f"<b>{v}</b>" if v else "" for v in ftt["FT"]], textposition="outside",
                   textfont={"size": 10, "color": "#0f5c4a", "family": _INTER})
+    # Self onboarded share of FT Started: darker bar over the teal one (same axis, so it
+    # is the bottom part of the bar). Only shown once there is at least one SO account.
+    if ftt["SO"].any():
+        figFT.add_bar(x=_xb, y=ftt["SO"].tolist(), name="Self onboarded",
+                      marker_color="#0b5345", marker_line_width=0, legendrank=2, yaxis="y2",
+                      cliponaxis=False,
+                      # Own count label so the number still shows when FT Started is
+                      # toggled off in the legend: white inside the bar when it fits,
+                      # dark green above it for short bars.
+                      text=[f"<b>{v}</b>" if v else "" for v in ftt["SO"]], textposition="auto",
+                      insidetextanchor="middle",
+                      insidetextfont={"size": 10, "color": "#ffffff", "family": _INTER},
+                      outsidetextfont={"size": 10, "color": "#0b5345", "family": _INTER},
+                      hovertemplate="Self onboarded: %{y}<extra></extra>")
     figFT.add_scatter(x=_xb, y=ftt["Activated"].tolist(), name="Activated (2+ Usage Days)",
                       yaxis="y2", legendgroup="act", legendrank=3, mode="lines+markers",
                       line={"color": "#1f4e79", "width": 1.5, "shape": "spline"},
@@ -4904,6 +5063,19 @@ def _aia_ops_refresh(state):
     _wa_received_total = 0
     _wa_replied_total = 0
     _wa_tat_values = []
+    # Self onboarded accounts (first integration within 24h of signup, signups from
+    # _SO_SPLIT_START). FT Started / FT Activated keep the OVERALL count; the hover
+    # shows how much of it was self onboarded.
+    _so_accts = (set(_INTEG_FUNNEL.loc[_INTEG_FUNNEL["so"].astype(bool), "acct"].astype(str))
+                 if _INTEG_FUNNEL is not None and len(_INTEG_FUNNEL) and "so" in _INTEG_FUNNEL.columns
+                 else set())
+    def _so_deal_ids(frame):
+        """record_ids in `frame` whose login email maps to a Self onboarded account."""
+        if not _so_accts or frame is None or not len(frame):
+            return set()
+        return {rid for rid, em in zip(frame["record_id"], frame["login_email_id"])
+                if str(_EMAIL_ACCT.get(_clean_email(em))) in _so_accts}
+    _ft_so_total = 0; _fta_so_total = 0
     for owner in sorted(df["deal_owner"].dropna().unique()):
         o   = df[df["deal_owner"]==owner]
         pd2 = _rng(o,"payment_date",s,e)
@@ -4915,10 +5087,16 @@ def _aia_ops_refresh(state):
         if "ft_activated_date" in o.columns:
             # FT Activated = this GM's deals that ENTERED the Free Trial Activated stage in
             # the period (HubSpot's own stage-entry date, synced into aia_live.ft_activated_date).
-            _o_ft_act = _rng(o, "ft_activated_date", s, e)["record_id"].nunique()
+            _o_fta_df = _rng(o, "ft_activated_date", s, e)
+            _o_ft_act = _o_fta_df["record_id"].nunique()
         else:   # column not in aia_live yet: the old dashboard-computed number
-            _o_ft_act = (_o_ft[_o_ft["login_email_id"].map(_ft_activated_email)]
-                ["record_id"].nunique() if len(_o_ft) else 0)
+            _o_fta_df = (_o_ft[_o_ft["login_email_id"].map(_ft_activated_email)]
+                         if len(_o_ft) else _o_ft)
+            _o_ft_act = _o_fta_df["record_id"].nunique() if len(_o_fta_df) else 0
+        _o_ft_n   = _o_ft["record_id"].nunique()
+        _o_ft_so  = len(_so_deal_ids(_o_ft))
+        _o_fta_so = len(_so_deal_ids(_o_fta_df))
+        _ft_so_total += _o_ft_so; _fta_so_total += _o_fta_so
         # VA revenue for this GM (same paid basis as AIA: max amount per deal, paid
         # within range) and Tot Revenue = AIA + VA. VA carries a one-time amount in
         # its own ot_amount_paid/ot_payment_date pair, so _va_paid_rev dates each
@@ -4952,8 +5130,10 @@ def _aia_ops_refresh(state):
             "WA Reply TAT (mins)": _wa_tat,
             "__waTip":             _wa_tip,
             "__waTatTip":          _wa_tat_tip,
-            "FT Started":   _o_ft["record_id"].nunique(),
+            "FT Started":   _o_ft_n,
             "FT Activated": _o_ft_act,
+            "__ftTip":      _so_split_txt(_o_ft_n, _o_ft_so) if _o_ft_n else "",
+            "__ftaTip":     _so_split_txt(_o_ft_act, _o_fta_so) if _o_ft_act else "",
             "AIA Paid":     _aia_paid,
             "AIA Revenue":  _aia_rev,
             "VA Paid":      _va_paid,
@@ -4982,6 +5162,9 @@ def _aia_ops_refresh(state):
                            if _wa_received_total else "")
         tot["__waTatTip"] = (f"Based on {_wa_replied_total} answered lead{'s' if _wa_replied_total != 1 else ''}"
                               if _wa_replied_total else "")
+        _ft_tot, _fta_tot = int(tot.get("FT Started", 0)), int(tot.get("FT Activated", 0))
+        tot["__ftTip"]  = _so_split_txt(_ft_tot, _ft_so_total) if _ft_tot else ""
+        tot["__ftaTip"] = _so_split_txt(_fta_tot, _fta_so_total) if _fta_tot else ""
         gm = pd.concat([gm, pd.DataFrame([tot])], ignore_index=True)
     # MRR KPI = Acquired MRR summed across GMs (includes refunds).
     _gm_mrr = _mrr_total
@@ -4992,8 +5175,18 @@ def _aia_ops_refresh(state):
         header_tips={
             "WA Reply Rate": "Leads whose MOST RECENT real question got a genuine GM/CSM reply ÷ how many leads asked one. \"ok\"/\"thanks\"-style messages don't count as a question, and the automated first message (asking the lead to pick a pain point) doesn't count as a reply. Date filter applies; campaign/channel filters don't.",
             "WA Reply TAT (mins)": "Median BUSINESS minutes (10am-6:30pm, Mon-Fri) from a lead's most recent real question to the GM/CSM's first genuine reply (not the automated first message). Nights, Saturdays and Sundays don't count. Unanswered questions excluded.",
+            "FT Started": "All free-trial starts in the period. Hover a number to see how many were GM assisted vs Self onboarded. " + _SO_NOTE,
+            "FT Activated": "All free-trial activations in the period. Hover a number to see how many were GM assisted vs Self onboarded. " + _SO_NOTE,
         },
-        tip_cols={"WA Reply Rate": "__waTip", "WA Reply TAT (mins)": "__waTatTip"})
+        tip_cols={"WA Reply Rate": "__waTip", "WA Reply TAT (mins)": "__waTatTip",
+                  "FT Started": "__ftTip", "FT Activated": "__ftaTip"})
+
+    # ── AiA Enterprise: GM x stage group ──
+    # Date range + Deal Owner filter apply; campaign/channel filters are AIA-deal
+    # concepts and are ignored here.
+    _ent = _ENT
+    if _o:    _ent = _ent[_ent["deal_owner"].isin(_o)]
+    state.aia_ent_json = _ent_grid(_ent, s, e)
 
     # UTM cohort
     rows2 = []
@@ -7353,6 +7546,7 @@ aiabot_cohort_view_list = ["Cohort %", "Users"]
 aiabot_cohort_view_ms = _ms_json(aiabot_cohort_view_list, [])
 
 aia_kpi_leads=0; aia_kpi_ds=0; aia_kpi_dc=0; aia_kpi_ft_started=0; aia_kpi_ft_activated=0
+aia_kpi_ft_started_tip=""; aia_kpi_ft_activated_tip=""
 aia_kpi_aia_paid=0; aia_kpi_aia_paid_exact=""; aia_kpi_gst_paid=0; aia_kpi_paid=0; aia_kpi_refunds=0
 aia_kpi_parked=0; aia_kpi_discards=0; aia_kpi_closed_lost=0
 aia_kpi_collected="₹0"; aia_kpi_collected_exact="₹0"; aia_kpi_mrr="₹0"; aia_kpi_mrr_exact="₹0"
@@ -7363,6 +7557,7 @@ aia_channel_pie_json = ""
 aia_channel_filter = "All"; aia_channel_order = []; aia_filter_label = ""
 aia_channel_click = ""; aia_channel_click_last = ""
 aia_gm_json=""; aia_utm_json=""; aia_incentive_json=""; aia_ft_json=""; aia_pocgap_json=""
+aia_ent_json=""
 aia_discard_df=pd.DataFrame(); aia_lost_df=pd.DataFrame(); aia_parked_df=pd.DataFrame()
 
 # Page 2
@@ -7434,11 +7629,18 @@ aia_ft_tip = ("• Every AIA Unpaid deals with a known FT start date\n"
               "⚪ No event that day")
 aia_pocgap_tip = ("Deals with a wrong/blank Login Email, plus signups with no referencing deal.\n"
                   "Uses the FT filters.")
+aia_ent_tip = ("HubSpot AiA Enterprise pipeline.\n"
+               "• Leads = Enterprise deals created in the date range\n"
+               "• Stage columns = deals that entered that stage group in the date range (HubSpot 'Date entered'), so a deal can appear in more than one column\n"
+               "• Groups: Prospecting (YTRO, DNP, CBR) · Discovery (First Call Done, Disc. Call Scheduled, Discovery Done, Feasibility Checked) · Evaluation (Trial Started, Training Completed, Value Msg Sent, Eng Timeline Approved) · Proposal (Quotation Sent) · Won (First Payment, Implementation Started, Go-live Done) · Lost (Out of Scope, Closed Lost, Parked, Discard)\n"
+               "• Hover a cell for the per-stage split. Deal Owner filter applies.")
 aia_incentive_tip = ("Achievement % = Revenue (or Customers, per GM's target type) ÷ Adjusted Target\n"
                       "Adjusted Target = Base Target + any gap carried forward from last month")
 aia_ft_trend_tip = ("• Leads = deals created that day\n"
                     "• FT Started = first-ever successful integration per account (internal excluded), counted on that day\n"
-                    "• Activated = of those, accounts with 2+ real-usage days (green/amber) in the last 28")
+                    "• Activated = of those, accounts with 2+ real-usage days (green/amber) in the last 28\n"
+                    "• Dark part of a bar = Self onboarded (first integration within 24h of signup, signups from "
+                    + _SO_SPLIT_START.strftime("%d %b %Y") + "); the rest is GM assisted")
 vaf_rev_tip = ("Revenue Matrix (₹)\n"
                "• Cohort Spread: Based on MRR + one-time revenue\n"
                "• Total MRR: Sum of MRR + one-time revenue\n"

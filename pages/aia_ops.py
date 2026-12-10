@@ -53,12 +53,12 @@ Leads
 <|part|class_name=kpi-card kpi-blue|
 FT Started
 
-<|{aia_kpi_ft_started}|text|class_name=kpi-value|hover_text=Accounts with a first-ever successful product integration in the selected period (not the HubSpot FT-start-date field).|>
+<|{aia_kpi_ft_started}|text|class_name=kpi-value|hover_text={aia_kpi_ft_started_tip}|>
 |>
 <|part|class_name=kpi-card kpi-blue|
 FT Activated
 
-<|{aia_kpi_ft_activated}|text|class_name=kpi-value|hover_text=Of those FT Started accounts, the ones with 2+ real-usage days (green/amber) in the last 28.|>
+<|{aia_kpi_ft_activated}|text|class_name=kpi-value|hover_text={aia_kpi_ft_activated_tip}|>
 |>
 <|part|class_name=kpi-card kpi-red|
 Refunds
@@ -80,6 +80,15 @@ Refunds
 **FT Started vs Activated Trend** <|ⓘ|text|hover_text={aia_ft_trend_tip}|class_name=info-ico|>
 
 <|chart|figure={aia_ft_trend_fig}|plot_config={trend_config}|>
+|>
+
+<|part|class_name=chart-card|
+**AiA Enterprise: GM x Deal Stage** <|ⓘ|text|hover_text={aia_ent_tip}|class_name=info-ico|>
+
+<|part|class_name=gridholder gridholder-aia_ent|
+<|{aia_ent_json}|text|mode=raw|>
+|>
+<iframe src="/grid/aia_ent" class="grid-frame" style="width:100%;height:200px;border:none;"></iframe>
 |>
 
 <|part|class_name=chart-card|
