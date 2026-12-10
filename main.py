@@ -2942,7 +2942,7 @@ def _wa_agent_reply_prepare(leads_df, wa_log):
     _WA_AGENT_PREP[0], _WA_AGENT_PREP[1], _WA_AGENT_PREP[2] = leads_df, wa_log, ldf
     return ldf.copy()
 
-def _wa_agent_reply_render(leads_df, wa_log, view="Total"):
+def _wa_agent_reply_render(leads_df, wa_log, view="Total", start=None, end=None):
     """WA Agent Reply Tracker (Marketing page): one row per signup day (IST)
     since the GM WhatsApp Agent's go-live (27 Oct 2026, 6:40pm IST), per
     exports/GM WhatsApp Agent Data Dictionary for Dashboards.pdf. Leads and
@@ -2987,14 +2987,20 @@ def _wa_agent_reply_render(leads_df, wa_log, view="Total"):
         r["Engaged"] = _cell(engaged, delivered)
         return r
 
+    # Rows = signup days inside the shared date range (start/end), clamped to the
+    # agent's go-live and today. No range given = every day since go-live (old behaviour).
     today = pd.Timestamp.today().normalize()
-    n_days = (today - _WA_AGENT_START).days + 1
+    hi = min(pd.Timestamp(end).normalize(), today) if end is not None else today
+    lo = max(pd.Timestamp(start).normalize(), _WA_AGENT_START) if start is not None else _WA_AGENT_START
+    n_days = (hi - lo).days + 1
     rows = []
-    for i in range(max(n_days, 1)):
-        d = today - pd.Timedelta(days=i)
+    for i in range(max(n_days, 0)):
+        d = hi - pd.Timedelta(days=i)
         g = ldf[ldf["cohort_date"] == d] if len(ldf) else ldf
         rows.append(_row(d.strftime("%d %b"), g))
-    rows.append(_row("Total", ldf))
+    # Total = the same range, not all-time.
+    tot_g = ldf[(ldf["cohort_date"] >= lo) & (ldf["cohort_date"] <= hi)] if len(ldf) else ldf
+    rows.append(_row("Total", tot_g))
 
     cols = list(rows[0].keys())
     disp, class_cols = {}, {}
@@ -3126,7 +3132,7 @@ def _load_instant_demo_funnel():
         print(f"[WARN] Instant Demo Funnel load failed: {ex} -- using empty frame")
     return out
 
-def _instant_demo_funnel_render(ddf, view="Total"):
+def _instant_demo_funnel_render(ddf, view="Total", start=None, end=None):
     """Instant Demo Funnel Tracker (Marketing page): one row per day. Buckets
     every lead who saw the card into exactly one of Joined / Did Not Join /
     Unknown, so Clicked always equals the three added together (funnel
@@ -3236,14 +3242,20 @@ def _instant_demo_funnel_render(ddf, view="Total"):
         r["Unknown"] = (_v(unk_n), "cell-zero" if unk_n == 0 else "", "")
         return r
 
+    # Rows = days inside the shared date range (start/end), clamped to the
+    # tracker's go-live and today. No range given = every day since go-live.
     today = pd.Timestamp.today().normalize()
-    n_days = (today - _INSTANT_DEMO_START).days + 1
+    hi = min(pd.Timestamp(end).normalize(), today) if end is not None else today
+    lo = max(pd.Timestamp(start).normalize(), _INSTANT_DEMO_START) if start is not None else _INSTANT_DEMO_START
+    n_days = (hi - lo).days + 1
     rows = []
-    for i in range(max(n_days, 1)):
-        d = today - pd.Timedelta(days=i)
+    for i in range(max(n_days, 0)):
+        d = hi - pd.Timedelta(days=i)
         g = ddf[ddf["day"] == d] if len(ddf) else ddf
         rows.append(_row(d.strftime("%d %b"), g))
-    rows.append(_row("Total", ddf))
+    # Total = the same range, not all-time.
+    tot_g = ddf[(ddf["day"] >= lo) & (ddf["day"] <= hi)] if len(ddf) else ddf
+    rows.append(_row("Total", tot_g))
 
     cols = list(rows[0].keys())
     disp, class_cols = {}, {}
@@ -6896,16 +6908,15 @@ def _mkt_refresh(state):
         state.self_ob_json = _self_ob_cohort_render(_SELF_OB_SESSIONS, _TALLY_CONNECTED, _view)
     state.mkt_signup_json = _mkt_signup_render(_MKT_SIGNUPS, _view)
 
-    # WA Agent Reply Tracker -- also independent of this page's own date
-    # range/channel filters, but DOES follow the shared Total/Percentages
-    # view (_view) like Self Onboarding Tracker and the UTM Source Cohort
-    # table.
-    state.wa_agent_reply_json = _wa_agent_reply_render(_WA_AGENT_REPLY_LEADS, _WA_LOG, _view)
+    # WA Agent Reply Tracker -- follows the shared Start/End range (_us/_ue, the
+    # UTM Source Cohort picker) and the shared Total/Percentages view (_view);
+    # ignores the channel/campaign filters.
+    state.wa_agent_reply_json = _wa_agent_reply_render(_WA_AGENT_REPLY_LEADS, _WA_LOG, _view, _us, _ue)
 
-    # Instant Demo Funnel Tracker -- also independent of this page's own date
-    # range/channel filters, but DOES follow the shared Total/Percentages
-    # view (_view) like Self Onboarding Tracker and WA Agent Reply Tracker.
-    state.instant_demo_json = _instant_demo_funnel_render(_INSTANT_DEMO_LEADS, _view)
+    # Instant Demo Funnel Tracker -- follows the shared Start/End range (_us/_ue,
+    # the UTM Source Cohort picker) and the shared Total/Percentages view
+    # (_view); ignores the channel/campaign filters.
+    state.instant_demo_json = _instant_demo_funnel_render(_INSTANT_DEMO_LEADS, _view, _us, _ue)
 
     # Nurture Funnel Tracker -- independent of this page's date range/channel
     # filters, follows the shared Total/Percentages view.
@@ -7875,7 +7886,8 @@ wa_agent_reply_tip = ("WA Agent Reply Tracker\n"
                "  signup text the website sends on their behalf).\n"
                "• Engaged = the lead agreed a specific call/demo time, with the GM or\n"
                "  the agent.\n"
-               "• Covers signups from the agent's go-live, 27 Oct 2026 6:40pm IST, onward.")
+               "• Covers signups from the agent's go-live, 27 Oct 2026 6:40pm IST, onward.\n"
+               "• Rows and Total follow the Start / End Date picker (UTM Source Cohort).")
 nurture_json=""
 nurture_tip = ("Nurture Funnel Tracker\n"
                "• Leads = Nurture-stage leads who got at least one nurture message\n"
@@ -7907,7 +7919,8 @@ instant_demo_tip = ("Instant Demo Funnel Tracker\n"
                "  specifically (not Unknown), how many went on to actually BOOK a\n"
                "  follow-up time over WhatsApp -- a reply alone doesn't count.\n"
                "• Percentages view: everything is a % of Saw Card, except the WhatsApp column,\n"
-               "  which is a % of Did Not Join -- the pool it's actually drawn from.")
+               "  which is a % of Did Not Join -- the pool it's actually drawn from.\n"
+               "• Rows and Total follow the Start / End Date picker (UTM Source Cohort).")
 mkt_cta_fig=go.Figure()
 mkt_hps_cac_fig=go.Figure()
 mkt_channel_spend_json=""; mkt_channel_leads_json=""
