@@ -3259,6 +3259,139 @@ def _instant_demo_funnel_render(ddf, view="Total"):
     return grid_payload_b64(df, "Day", autosize=True, center_all=True, no_sort=True, sortable=False,
                             class_cols=class_cols or None, hdr_class_cols=hdr_groups)
 
+# ── Nurture Funnel Tracker (Marketing page) ──────────────────────────────────
+# Nurture Engine (HubSpot Nurture-stage leads pushed to a free trial), same
+# Supabase project as SUPABASE_URL. One row per nurtured lead (test phones and
+# never-messaged holdout leads excluded: a lead only counts once a nurture
+# message actually went out). Two rows in the grid:
+#   - Since 08 Dec = leads whose first nurture message went out on/after
+#     _NURTURE_LIVE_START, when the full setup went live (industry video D0, AI
+#     SDR books the free trial call itself, GM hand-offs, full tracking).
+#   - All time = every nurtured lead, including the Oct test and Nov pilot.
+# Stage columns (Signed Up .. Paid) come from hubspot_deal_logs (every stage
+# change, whoever made it) and only count a change AFTER the lead's first
+# nurture message. Call Booked = an lr_meetings invite matched by the last 10
+# phone digits, created after the first nurture message (AI SDR or GM booking).
+_NURTURE_LIVE_START = pd.Timestamp("2026-12-08")
+
+def _load_nurture_funnel():
+    """One row per nurtured lead with a flag per funnel step. Returns None on a
+    Supabase failure so the caller can keep the last good frame."""
+    cols = ["first_sent_day", "delivered", "read", "replied", "booked",
+            "signed_up", "ft_started", "ft_activated", "paid"]
+    if not SUPABASE_URL:
+        return pd.DataFrame(columns=cols)
+    try:
+        df = _q(SUPABASE_URL, r"""
+            WITH cfg AS (
+                SELECT coalesce(rules->'test_phones', '[]'::jsonb) AS tp
+                FROM public.nurture_tracks WHERE track = 'nurture_engine'
+            ),
+            e AS MATERIALIZED (
+                SELECT en.id, en.lead_phone, en.deal_record_id::text AS deal
+                FROM public.enrollments en, cfg
+                WHERE en.track = 'nurture_engine' AND NOT (cfg.tp ? en.lead_phone)
+            ),
+            l AS MATERIALIZED (
+                SELECT c.enrollment_id, min(c.sent_at) AS first_sent,
+                       bool_or(c.delivered_at IS NOT NULL) AS delivered,
+                       bool_or(c.read_at IS NOT NULL) AS read
+                FROM public.campaign_touch_ledger c
+                JOIN e ON e.id = c.enrollment_id
+                WHERE c.track = 'nurture_engine' AND c.status <> 'skipped'
+                  AND c.sent_at IS NOT NULL
+                GROUP BY 1
+            ),
+            el AS MATERIALIZED (
+                SELECT e.*, l.first_sent, l.delivered, l.read
+                FROM e JOIN l ON l.enrollment_id = e.id
+            ),
+            rep AS (   -- button tap, link click, or a real typed reply (auto-replies excluded)
+                SELECT DISTINCT a.enrollment_id
+                FROM public.nurture_alerts a JOIN el ON el.id = a.enrollment_id
+                WHERE (a.kind IN ('trial_tap','question_tap','trial_click','question_click','replied_gm')
+                       AND coalesce(a.detail, '') NOT IN ('sdr_no_pick','sdr_other_time'))
+                   OR (a.kind = 'reply' AND NOT public.ne_is_auto_reply(a.detail))
+            ),
+            bk AS (
+                SELECT DISTINCT el.id
+                FROM el JOIN public.lr_meetings m
+                  ON m.lead_phone10 = right(el.lead_phone, 10) AND m.created_at > el.first_sent
+            ),
+            st AS (
+                SELECT el.id, array_agg(DISTINCT h.deal_stage) AS stages
+                FROM el JOIN public.hubspot_deal_logs h
+                  ON h.record_id = el.deal AND h.created_at > el.first_sent
+                GROUP BY 1
+            )
+            SELECT (el.first_sent AT TIME ZONE 'Asia/Kolkata')::date AS first_sent_day,
+                   el.delivered, el.read,
+                   (rep.enrollment_id IS NOT NULL OR bk.id IS NOT NULL) AS replied,
+                   (bk.id IS NOT NULL) AS booked,
+                   coalesce(st.stages && ARRAY['Product Signed Up','Free Trial Started',
+                            'Free Trial Activated','Payment Done'], false) AS signed_up,
+                   coalesce(st.stages && ARRAY['Free Trial Started','Free Trial Activated',
+                            'Payment Done'], false) AS ft_started,
+                   coalesce(st.stages && ARRAY['Free Trial Activated','Payment Done'], false) AS ft_activated,
+                   coalesce('Payment Done' = ANY(st.stages), false) AS paid
+            FROM el
+            LEFT JOIN rep ON rep.enrollment_id = el.id
+            LEFT JOIN bk ON bk.id = el.id
+            LEFT JOIN st ON st.id = el.id
+        """, statement_timeout_ms=25000)
+        if len(df):
+            df["first_sent_day"] = pd.to_datetime(df["first_sent_day"]).dt.normalize()
+            for b in cols[1:]:
+                df[b] = df[b].fillna(False).astype(bool)
+        return df
+    except Exception as ex:
+        print(f"[WARN] Nurture Funnel load failed: {ex} -- keeping last good data")
+        return None
+
+def _nurture_funnel_render(ndf, view="Total"):
+    """Nurture Funnel Tracker: two rows (Since 08 Dec, All time), one column per
+    funnel step. `view` is the shared Total/Percentages dropdown: Percentages
+    shows Delivered as % of Leads and every later step as % of Delivered."""
+    pct_view = (view == "Percentages")
+    steps = [("Delivered", "delivered"), ("Read", "read"), ("Replied", "replied"),
+             ("Call Booked", "booked"), ("Signed Up", "signed_up"),
+             ("FT Started", "ft_started"), ("FT Activated", "ft_activated"), ("Paid", "paid")]
+    if ndf is None or not len(ndf):
+        ndf = pd.DataFrame(columns=["first_sent_day"] + [c for _, c in steps])
+
+    def _row(label, g):
+        leads = len(g)
+        delivered = int(g["delivered"].sum()) if leads else 0
+        r = {"Period": (label, "", ""), "Leads": (leads, "cell-zero" if leads == 0 else "", "")}
+        for name, col in steps:
+            n = int(g[col].sum()) if leads else 0
+            if pct_view:
+                base = leads if col == "delivered" else delivered
+                val = f"{round(n / base * 100, 1)}%" if base else "0.0%"
+            else:
+                val = n
+            r[name] = (val, "cell-zero" if n == 0 else "", "")
+        return r
+
+    since = ndf[ndf["first_sent_day"] >= _NURTURE_LIVE_START] if len(ndf) else ndf
+    rows = [_row("Since " + _NURTURE_LIVE_START.strftime("%d %b"), since),
+            _row("All time", ndf)]
+
+    cols = list(rows[0].keys())
+    disp, class_cols = {}, {}
+    for c in cols:
+        disp[c] = [r[c][0] for r in rows]
+        clv = [r[c][1] for r in rows]
+        if any(clv):
+            disp[c + "__cls"] = clv
+            class_cols[c] = c + "__cls"
+    df = pd.DataFrame(disp)
+    hdr_groups = {"Call Booked": "hdr-joined", "Signed Up": "hdr-acct-light",
+                  "FT Started": "hdr-acct-light", "FT Activated": "hdr-acct-light",
+                  "Paid": "hdr-acct"}
+    return grid_payload_b64(df, "Period", autosize=True, center_all=True, no_sort=True, sortable=False,
+                            class_cols=class_cols or None, hdr_class_cols=hdr_groups)
+
 def _prep_gm_slots(df):
     """date -> midnight; slots numeric; keep the LATEST snapshot per (date, gm) so a
     same-day re-write via created_at doesn't double-count."""
@@ -3496,6 +3629,9 @@ _TALLY_CONNECTED = _load_tally_connected(
 _MKT_SIGNUPS = _load_mkt_signups()
 _WA_AGENT_REPLY_LEADS = _load_wa_agent_reply()
 _INSTANT_DEMO_LEADS = _load_instant_demo_funnel()
+_NURTURE_LEADS = _load_nurture_funnel()
+if _NURTURE_LEADS is None:
+    _NURTURE_LEADS = pd.DataFrame()
 
 _AIA    = _prep_aia(_RAW_AIA)
 _VA     = _prep_va(_RAW_VA)
@@ -3931,7 +4067,7 @@ def _reload_data():
     global _AIA, _VA, _AIA_LI, _VA_LI, _INCENTIVE_TARGETS, _MKT, _UPL, _SYN, _ACT_EVENTS, _DVIEW_EVENTS, _ENT
     global _EMAIL_ACCT, _ACTIVE_WEEKS, _ACTIVE_WEEKS_UPL, _ACTIVE_WEEKS_SYN, _ACTIVE_WEEKS_EV, _ACCT_DATES, _REAL_DATES, _INTEG_FUNNEL, _ONBOARD_DATES, _ACCT_PHONE, _CONTACT_ID, _INTERNAL_ACCTS, _BILLING_END, _LAST_SYNC, _ACCT_BY_EMAIL, _CBILL, _DB_EVENTS
     global _RAW_GA, _RAW_CONV, _RAW_CONTACTS, _GA, _CONV, _CONTACTS, _FT_HEALTH_DF, _POCGAP_DF, _aiaBOT, _GM_SLOTS, _WA_LOG, _CLICKS
-    global _SELF_OB_SESSIONS, _TALLY_CONNECTED, _WA_AGENT_REPLY_LEADS, _INSTANT_DEMO_LEADS, _DATA_VERSION, _MKT_SIGNUPS
+    global _SELF_OB_SESSIONS, _TALLY_CONNECTED, _WA_AGENT_REPLY_LEADS, _INSTANT_DEMO_LEADS, _DATA_VERSION, _MKT_SIGNUPS, _NURTURE_LEADS
     _RAW_AIA, _RAW_VA, _RAW_LI, _RAW_INC, _RAW_MKT, _RAW_UPL, _RAW_SYN, _RAW_ACT = _load_all()
     _RAW_GA, _RAW_CONV, _RAW_CONTACTS = _load_signals()
     _GA, _CONV, _CONTACTS = _prep_signals(_RAW_GA, _RAW_CONV, _RAW_CONTACTS)
@@ -3946,6 +4082,9 @@ def _reload_data():
         _MKT_SIGNUPS = _new_signups
     _WA_AGENT_REPLY_LEADS = _load_wa_agent_reply()
     _INSTANT_DEMO_LEADS = _load_instant_demo_funnel()
+    _new_nurture = _load_nurture_funnel()
+    if _new_nurture is not None:          # Supabase hiccup: keep the last good numbers
+        _NURTURE_LEADS = _new_nurture
     _AIA = _prep_aia(_RAW_AIA)
     _VA  = _prep_va(_RAW_VA)
     _ENT = _prep_ent(_load_ent())
@@ -6768,6 +6907,10 @@ def _mkt_refresh(state):
     # view (_view) like Self Onboarding Tracker and WA Agent Reply Tracker.
     state.instant_demo_json = _instant_demo_funnel_render(_INSTANT_DEMO_LEADS, _view)
 
+    # Nurture Funnel Tracker -- independent of this page's date range/channel
+    # filters, follows the shared Total/Percentages view.
+    state.nurture_json = _nurture_funnel_render(_NURTURE_LEADS, _view)
+
     _daily_signals_refresh(state)   # Daily-signals cards follow the nav channel filter too
 
     # Channel pies — always show ALL channels (from the channel-unfiltered data)
@@ -7733,6 +7876,20 @@ wa_agent_reply_tip = ("WA Agent Reply Tracker\n"
                "• Engaged = the lead agreed a specific call/demo time, with the GM or\n"
                "  the agent.\n"
                "• Covers signups from the agent's go-live, 27 Oct 2026 6:40pm IST, onward.")
+nurture_json=""
+nurture_tip = ("Nurture Funnel Tracker\n"
+               "• Leads = Nurture-stage leads who got at least one nurture message\n"
+               "  (test numbers excluded).\n"
+               "• Since 08 Dec = leads whose first message went out after the full setup\n"
+               "  went live (AI SDR books the free trial call itself). All time also\n"
+               "  includes the Oct test and Nov pilot.\n"
+               "• Delivered / Read = at least one WhatsApp message delivered / read.\n"
+               "• Replied = tapped a button, clicked a link or typed a real reply\n"
+               "  (business auto-replies don't count).\n"
+               "• Call Booked = free trial call booked by the AI SDR or a GM.\n"
+               "• Signed Up / FT Started / FT Activated / Paid = HubSpot deal reached that\n"
+               "  stage or later, after the lead's first nurture message.\n"
+               "• Percentages view: Delivered is % of Leads, the rest are % of Delivered.")
 instant_demo_json=""
 instant_demo_tip = ("Instant Demo Funnel Tracker\n"
                "• Each row = the day a lead saw the \"Start Instant Demo\" card\n"
