@@ -66,6 +66,18 @@ MARKETING_PAGE = """
 |>
 
 <|part|class_name=chart-card|
+<|part|class_name=mkt-tablehead|
+**Enterprise Nurture Funnel** <|ⓘ|text|hover_text={ent_funnel_tip}|class_name=info-ico|>
+<|{ent_date_range}|date_range|label_start=Lead From|label_end=Lead To|format=dd/MM/yyyy|on_change=on_ent_date|class_name=mkt-utm-date|>
+|>
+
+<|part|class_name=gridholder gridholder-ent_funnel|
+<|{ent_funnel_json}|text|mode=raw|>
+|>
+<iframe src="/grid/ent_funnel" class="grid-frame" style="width:100%;height:210px;border:none;"></iframe>
+|>
+
+<|part|class_name=chart-card|
 **Instant Demo Funnel Tracker** <|ⓘ|text|hover_text={instant_demo_tip}|class_name=info-ico|>  *(view follows the nav-bar View dropdown)*
 
 <|part|class_name=gridholder gridholder-instant_demo|
