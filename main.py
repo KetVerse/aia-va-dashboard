@@ -3404,6 +3404,92 @@ def _nurture_funnel_render(ndf, view="Total"):
     return grid_payload_b64(df, "Period", autosize=True, center_all=True, no_sort=True, sortable=False,
                             class_cols=class_cols or None, hdr_class_cols=hdr_groups)
 
+# ── Enterprise Nurture Funnel (Marketing page) ───────────────────────────────
+# New AiA Enterprise leads (UM bucket 'Enterprise') since the enterprise setup
+# went live (_ENT_FUNNEL_START); older/backfilled leads are left out. One row per
+# lead. The milestone dates (reached_at .. paid_at) are filled on the Ultimate
+# Master row every 30 min by the n8n workflow "AiA Enterprise - Funnel Sync"
+# (dtpa9ysZsIbEeoL4): chat milestones from lr_wa_logs / AI SDR - Conversations /
+# bookings, stage milestones from HubSpot stage-entered dates (so a deal that
+# moved on to Discard still counts). This table only counts them.
+# It is a NURTURE funnel: Call Booked = booked by our system (AI SDR / chat
+# auto-scheduler), not calls an SGM set up by hand; DS Call Done, Trial Started
+# and Paid only count leads whose call our system booked. The whole enterprise
+# pipeline is already on AIA Ops (AiA Enterprise: GM x Deal Stage).
+# Rows: Total, We texted first (got our sequence), They texted first (messaged
+# the SGM before we did). Follows the shared Start/End range on the lead's
+# created day (IST). Counts only (no Percentages view).
+_ENT_FUNNEL_START = pd.Timestamp("2026-12-02")
+
+def _load_ent_funnel():
+    """One row per new enterprise lead with a flag per milestone. Returns None on
+    a Supabase failure so the caller can keep the last good frame."""
+    cols = ["day", "they_first", "reached", "replied", "booked",
+            "call_done", "trial", "paid"]
+    if not SUPABASE_URL:
+        return pd.DataFrame(columns=cols)
+    try:
+        df = _q(SUPABASE_URL, r"""
+            SELECT (created_at AT TIME ZONE 'Asia/Kolkata')::date AS day,
+                   coalesce(first_touch_status, '') = 'skipped_texted_sgm' AS they_first,
+                   reached_at IS NOT NULL AS reached,
+                   replied_at IS NOT NULL AS replied,
+                   booked_at IS NOT NULL AS booked,
+                   (booked_at IS NOT NULL AND call_done_at IS NOT NULL) AS call_done,
+                   (booked_at IS NOT NULL AND trial_started_at IS NOT NULL) AS trial,
+                   (booked_at IS NOT NULL AND paid_at IS NOT NULL) AS paid
+            FROM public."AI SDR - Ultimate Master"
+            WHERE bucket = 'Enterprise'
+              AND created_at >= timestamptz '2026-12-02 00:00+05:30'
+              AND right(regexp_replace(coalesce(lead_phone, ''), '[^0-9]', '', 'g'), 10) <> '7057887169'
+              AND coalesce(lead_name, '') NOT ILIKE 'test%'
+        """, statement_timeout_ms=20000)
+        if len(df):
+            df["day"] = pd.to_datetime(df["day"]).dt.normalize()
+            for b in cols[1:]:
+                df[b] = df[b].fillna(False).astype(bool)
+        return df
+    except Exception as ex:
+        print(f"[WARN] Enterprise Nurture Funnel load failed: {ex} -- keeping last good data")
+        return None
+
+def _ent_funnel_render(edf, start=None, end=None):
+    """Enterprise Nurture Funnel: Total, We texted first, They texted first, over
+    leads whose created day falls in the shared Start/End range."""
+    steps = [("Reached", "reached"), ("Replied", "replied"), ("Call Booked", "booked"),
+             ("DS Call Done", "call_done"), ("Trial Started", "trial"), ("Paid", "paid")]
+    if edf is None or not len(edf):
+        edf = pd.DataFrame(columns=["day", "they_first"] + [c for _, c in steps])
+    if len(edf) and start is not None and end is not None:
+        edf = edf[(edf["day"] >= pd.Timestamp(start).normalize()) &
+                  (edf["day"] <= pd.Timestamp(end).normalize())]
+
+    def _row(label, g):
+        leads = len(g)
+        r = {"Leads From": (label, "", ""), "Leads": (leads, "cell-zero" if leads == 0 else "", "")}
+        for name, col in steps:
+            n = int(g[col].sum()) if leads else 0
+            r[name] = (n, "cell-zero" if n == 0 else "", "")
+        return r
+
+    they = edf[edf["they_first"]] if len(edf) else edf
+    we = edf[~edf["they_first"]] if len(edf) else edf
+    rows = [_row("Total", edf), _row("We texted first", we), _row("They texted first", they)]
+
+    cols = list(rows[0].keys())
+    disp, class_cols = {}, {}
+    for c in cols:
+        disp[c] = [r[c][0] for r in rows]
+        clv = [r[c][1] for r in rows]
+        if any(clv):
+            disp[c + "__cls"] = clv
+            class_cols[c] = c + "__cls"
+    df = pd.DataFrame(disp)
+    hdr_groups = {"Call Booked": "hdr-joined", "DS Call Done": "hdr-acct-light",
+                  "Trial Started": "hdr-acct-light", "Paid": "hdr-acct"}
+    return grid_payload_b64(df, "Leads From", autosize=True, center_all=True, no_sort=True, sortable=False,
+                            class_cols=class_cols or None, hdr_class_cols=hdr_groups, total_inline=True)
+
 def _prep_gm_slots(df):
     """date -> midnight; slots numeric; keep the LATEST snapshot per (date, gm) so a
     same-day re-write via created_at doesn't double-count."""
@@ -3644,6 +3730,9 @@ _INSTANT_DEMO_LEADS = _load_instant_demo_funnel()
 _NURTURE_LEADS = _load_nurture_funnel()
 if _NURTURE_LEADS is None:
     _NURTURE_LEADS = pd.DataFrame()
+_ENT_FUNNEL_LEADS = _load_ent_funnel()
+if _ENT_FUNNEL_LEADS is None:
+    _ENT_FUNNEL_LEADS = pd.DataFrame()
 
 _AIA    = _prep_aia(_RAW_AIA)
 _VA     = _prep_va(_RAW_VA)
@@ -4121,7 +4210,7 @@ def _reload_data():
     global _AIA, _VA, _AIA_LI, _VA_LI, _INCENTIVE_TARGETS, _MKT, _UPL, _SYN, _ACT_EVENTS, _DVIEW_EVENTS, _ENT
     global _EMAIL_ACCT, _ACTIVE_WEEKS, _ACTIVE_WEEKS_UPL, _ACTIVE_WEEKS_SYN, _ACTIVE_WEEKS_EV, _ACCT_DATES, _REAL_DATES, _INTEG_FUNNEL, _ONBOARD_DATES, _ACCT_PHONE, _CONTACT_ID, _INTERNAL_ACCTS, _BILLING_END, _LAST_SYNC, _ACCT_BY_EMAIL, _CBILL, _DB_EVENTS
     global _RAW_GA, _RAW_CONV, _RAW_CONTACTS, _GA, _CONV, _CONTACTS, _FT_HEALTH_DF, _POCGAP_DF, _aiaBOT, _GM_SLOTS, _WA_LOG, _CLICKS
-    global _SELF_OB_SESSIONS, _TALLY_CONNECTED, _WA_AGENT_REPLY_LEADS, _INSTANT_DEMO_LEADS, _DATA_VERSION, _MKT_SIGNUPS, _NURTURE_LEADS
+    global _SELF_OB_SESSIONS, _TALLY_CONNECTED, _WA_AGENT_REPLY_LEADS, _INSTANT_DEMO_LEADS, _DATA_VERSION, _MKT_SIGNUPS, _NURTURE_LEADS, _ENT_FUNNEL_LEADS
     _RAW_AIA, _RAW_VA, _RAW_LI, _RAW_INC, _RAW_MKT, _RAW_UPL, _RAW_SYN, _RAW_ACT = _load_all()
     _RAW_GA, _RAW_CONV, _RAW_CONTACTS = _load_signals()
     _GA, _CONV, _CONTACTS = _prep_signals(_RAW_GA, _RAW_CONV, _RAW_CONTACTS)
@@ -4139,6 +4228,9 @@ def _reload_data():
     _new_nurture = _load_nurture_funnel()
     if _new_nurture is not None:          # Supabase hiccup: keep the last good numbers
         _NURTURE_LEADS = _new_nurture
+    _new_ent_funnel = _load_ent_funnel()
+    if _new_ent_funnel is not None:       # Supabase hiccup: keep the last good numbers
+        _ENT_FUNNEL_LEADS = _new_ent_funnel
     _AIA = _prep_aia(_RAW_AIA)
     _VA  = _prep_va(_RAW_VA)
     _ENT = _prep_ent(_load_ent())
@@ -6607,6 +6699,23 @@ def on_mkt_utm_date(state):
         state.va_date_range = [dr[0], dr[1]]
         on_aia_filter_change(state)
 
+def _ent_range(state):
+    """Enterprise Nurture Funnel picker range. The default end date is fixed when the
+    server starts, so while the user hasn't changed it, treat it as 'today'
+    (otherwise a long-running container would stop counting new leads)."""
+    dr = state.ent_date_range
+    if not (isinstance(dr, (list, tuple)) and len(dr) == 2 and dr[0] and dr[1]):
+        return date(2026, 12, 2), _ist_today()
+    end = dr[1].date() if isinstance(dr[1], datetime) else dr[1]
+    if end == _ENT_DEFAULT_END:
+        end = max(end, _ist_today())
+    return dr[0], end
+
+def on_ent_date(state):
+    """Enterprise Nurture Funnel Start/End picker changed: re-render just that table."""
+    s0, e0 = _ent_range(state)
+    state.ent_funnel_json = _ent_funnel_render(_ENT_FUNNEL_LEADS, s0, e0)
+
 def on_mkt_sig_date(state):
     """Daily-signals date picker changed — clamp to the valid window (45 days ago →
     yesterday) and re-render just the 6 cards for that day (the rest of the
@@ -6966,6 +7075,12 @@ def _mkt_refresh(state):
     # Nurture Funnel Tracker -- independent of this page's date range/channel
     # filters, follows the shared Total/Percentages view.
     state.nurture_json = _nurture_funnel_render(_NURTURE_LEADS, _view)
+
+    # Enterprise Nurture Funnel -- its own Start/End picker (ent_date_range) on
+    # the lead's created day; counts only, so it ignores the Total/Percentages
+    # view and the channel/campaign filters.
+    _ent_s, _ent_e = _ent_range(state)
+    state.ent_funnel_json = _ent_funnel_render(_ENT_FUNNEL_LEADS, _ent_s, _ent_e)
 
     _daily_signals_refresh(state)   # Daily-signals cards follow the nav channel filter too
 
@@ -7948,6 +8063,26 @@ nurture_tip = ("Nurture Funnel Tracker\n"
                "• Signed Up / FT Started / FT Activated / Paid = HubSpot deal reached that\n"
                "  stage or later, after the lead's first nurture message.\n"
                "• Percentages view: Delivered is % of Leads, the rest are % of Delivered.")
+ent_funnel_json=""
+_ENT_DEFAULT_END = _ist_today()
+ent_date_range = [date(2026, 12, 2), _ENT_DEFAULT_END]   # Enterprise Nurture Funnel picker
+ent_funnel_tip = ("Enterprise Nurture Funnel\n"
+               "• What happened to new AiA Enterprise leads in our nurture system\n"
+               "  (created between the Lead From / Lead To dates, from 02 Dec; test\n"
+               "  numbers excluded). The full enterprise pipeline is on AIA Ops.\n"
+               "• We texted first = we sent the first message (WhatsApp template,\n"
+               "  SGM WhatsApp or email). They texted first = the lead messaged the\n"
+               "  SGM before we did.\n"
+               "• Reached = a WhatsApp landed (AI SDR delivered, or sent from the SGM's\n"
+               "  WhatsApp). Leads who texted first count as reached.\n"
+               "• Replied = any reply. For leads who texted first: replied back after\n"
+               "  our first answer.\n"
+               "• Call Booked = booked by our system (AI SDR or the chat auto-scheduler).\n"
+               "  Calls an SGM sets up by hand are not counted.\n"
+               "• DS Call Done / Trial Started / Paid = of the calls our system booked:\n"
+               "  the deal ever entered Discovery Call Scheduled, First Call Done or later\n"
+               "  / Product Trial Started or later / First payment received.\n"
+               "• Updated every 30 min.")
 instant_demo_json=""
 instant_demo_tip = ("Instant Demo Funnel Tracker\n"
                "• Each row = the day a lead saw the \"Start Instant Demo\" card\n"
