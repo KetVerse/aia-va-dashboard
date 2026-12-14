@@ -3859,8 +3859,9 @@ def _so_split_txt(total, so):
     """'GM assisted 3 · Self onboarded 7' for hover text (total = overall count)."""
     return f"GM assisted {int(total) - int(so)} · Self onboarded {int(so)}"
 
-_SO_NOTE = (f"Self onboarded = first integration within 24h of signup (signups from "
-            f"{_SO_SPLIT_START.strftime('%d %b %Y')}; earlier leads count as GM assisted).")
+_SO_NOTE = (f"Self onboarded = first integration within 24h of signup with no GM contact before "
+            f"the signup (manual WhatsApp or a booked call); signups from "
+            f"{_SO_SPLIT_START.strftime('%d %b %Y')}; earlier leads count as GM assisted.")
 
 def _load_integ_funnel():
     """Onboarding funnel (aia_onboarding_funnel — internal + karboncard/korefi already
@@ -3870,12 +3871,52 @@ def _load_integ_funnel():
     integrate would otherwise be counted as a "new integration" on several days
     (e.g. AJC & Co counted on 06-Aug, 14-Aug AND 17-Sep). MIN() collapses those to the
     account's first-ever integration so the FT trend counts each firm once."""
+    # gm_touch = a GM reached the lead BEFORE the product signup: a manual (non-auto)
+    # outbound WhatsApp (lr_wa_logs) or a booked meeting that started at/before signup
+    # (lr_meetings). Bot messages alone do not count. The lead is matched by EMAIL *and*
+    # PHONE (last 10 digits, from contacts_hs / aia_user_profiles): a lead often fills the
+    # ad form with one email and signs up to the product with another, and only the phone
+    # ties the two together. Evaluated only for signups on/after the split date (older
+    # ones are never SO), which keeps the query cheap.
+    _split = _SO_SPLIT_START.strftime("%Y-%m-%d")
+    _base = ("SELECT account_id::text AS acct, MIN(first_integration_success_at) AS ts, "
+             "MIN(signed_up_at) AS su FROM public.aia_onboarding_funnel "
+             "WHERE first_integration_success_at IS NOT NULL AND account_id IS NOT NULL "
+             "GROUP BY account_id")
+    _touch_sql = (
+        "WITH x AS (" + _base + "), "
+        "n AS (SELECT * FROM x WHERE su >= '" + _split + " 00:00:00+05:30'::timestamptz), "
+        "ids AS ("
+        "SELECT n.acct, lower(o.email) AS email, NULL::text AS ph FROM n "
+        "JOIN public.aia_onboarding_funnel o ON o.account_id::text = n.acct "
+        "UNION SELECT n.acct, NULL, right(regexp_replace(c.phone_num,'\\D','','g'),10) FROM n "
+        "JOIN public.aia_onboarding_funnel o ON o.account_id::text = n.acct "
+        "JOIN public.contacts_hs c ON lower(c.email) = lower(o.email) "
+        "WHERE length(regexp_replace(coalesce(c.phone_num,''),'\\D','','g')) >= 10 "
+        "UNION SELECT n.acct, NULL, right(regexp_replace(p.phone,'\\D','','g'),10) FROM n "
+        "JOIN public.aia_onboarding_funnel o ON o.account_id::text = n.acct "
+        "JOIN public.aia_user_profiles p ON lower(p.email) = lower(o.email) "
+        "WHERE length(regexp_replace(coalesce(p.phone,''),'\\D','','g')) >= 10), "
+        "t AS (SELECT n.acct, ("
+        "EXISTS (SELECT 1 FROM ids i JOIN public.lr_wa_logs l "
+        "ON (lower(l.lead_email) = i.email OR right(split_part(l.chat_id,'@',1),10) = i.ph) "
+        "WHERE i.acct = n.acct AND l.is_outbound AND NOT COALESCE(l.is_auto,false) "
+        "AND l.sent_at < n.su) "
+        "OR EXISTS (SELECT 1 FROM ids i JOIN public.lr_meetings m "
+        "ON (lower(m.lead_email) = i.email OR right(regexp_replace(m.lead_phone10,'\\D','','g'),10) = i.ph) "
+        "WHERE i.acct = n.acct AND m.status IN ('created','updated','done') "
+        "AND m.created_at < n.su AND m.agreed_time <= n.su)) AS gm_touch FROM n) "
+        "SELECT x.acct, x.ts, x.su, COALESCE(t.gm_touch, false) AS gm_touch "
+        "FROM x LEFT JOIN t ON t.acct = x.acct")
     try:
-        d = _q(SUPABASE_URL,
-               "SELECT account_id::text AS acct, MIN(first_integration_success_at) AS ts, "
-               "MIN(signed_up_at) AS su "
-               "FROM public.aia_onboarding_funnel WHERE first_integration_success_at IS NOT NULL "
-               "AND account_id IS NOT NULL GROUP BY account_id")
+        try:
+            d = _q(SUPABASE_URL, _touch_sql)
+        except Exception as ex:
+            # Touch lookup failed: keep the FT trend working but do NOT claim anyone is
+            # self onboarded (conservative: everyone counts as GM assisted).
+            print(f"[WARN] SO gm_touch lookup failed, SO shown as 0: {ex}")
+            d = _q(SUPABASE_URL, _base)
+            d["gm_touch"] = True
     except Exception as ex:
         print(f"[WARN] integ_funnel load failed: {ex}")
         return pd.DataFrame(columns=["acct", "day", "so"])
@@ -3887,7 +3928,8 @@ def _load_integ_funnel():
     ts, su = _ist("ts"), _ist("su")
     # so = Self onboarded: first successful integration within 24h of signup, for
     # signups on/after _SO_SPLIT_START. Earlier signups are not split (so = False).
-    so = su.notna() & (su >= _SO_SPLIT_START) & ((ts - su) <= _SO_WINDOW)
+    touched = d["gm_touch"].fillna(True).astype(bool)
+    so = su.notna() & (su >= _SO_SPLIT_START) & ((ts - su) <= _SO_WINDOW) & ~touched
     return (pd.DataFrame({"acct": d["acct"].astype(str), "day": ts.dt.normalize(), "so": so})
               .dropna(subset=["day"]))
 
@@ -7796,7 +7838,8 @@ aia_incentive_tip = ("Achievement % = Revenue (or Customers, per GM's target typ
 aia_ft_trend_tip = ("• Leads = deals created that day\n"
                     "• FT Started = first-ever successful integration per account (internal excluded), counted on that day\n"
                     "• Activated = of those, accounts with 2+ real-usage days (green/amber) in the last 28\n"
-                    "• Dark part of a bar = Self onboarded (first integration within 24h of signup, signups from "
+                    "• Dark part of a bar = Self onboarded (first integration within 24h of signup and no GM "
+                    "WhatsApp or booked call before the signup; signups from "
                     + _SO_SPLIT_START.strftime("%d %b %Y") + "); the rest is GM assisted")
 vaf_rev_tip = ("Revenue Matrix (₹)\n"
                "• Cohort Spread: Based on MRR + one-time revenue\n"
