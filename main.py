@@ -5524,7 +5524,10 @@ def _aia_ops_refresh(state):
                     "Combined MRR tip":   mrr_tip,
                 })
             if inc_rows:
-                inc_df = pd.DataFrame(inc_rows).sort_values("Incentive Payout", ascending=False).reset_index(drop=True)
+                # default order: Customers desc, ties broken by AIA+VA Revenue desc
+                inc_df = (pd.DataFrame(inc_rows)
+                          .sort_values(["Customers", "AIA+VA Revenue"], ascending=[False, False], kind="mergesort")
+                          .reset_index(drop=True))
                 tot_row = {"GM":"Total","Gap (Prev Month)":inc_df["Gap (Prev Month)"].sum(),
                            "AIA+VA Revenue":inc_df["AIA+VA Revenue"].sum(),
                            "Combined MRR":inc_df["Combined MRR"].sum(),
@@ -5536,7 +5539,7 @@ def _aia_ops_refresh(state):
                            "AIA+VA Revenue tip":"","Combined MRR tip":""}
                 inc_df = pd.concat([inc_df, pd.DataFrame([tot_row])], ignore_index=True)
                 state.aia_incentive_json = grid_payload_b64(
-                    inc_df, "GM", sort_default_col="AIA+VA Revenue",
+                    inc_df, "GM", sort_default_col="Customers", no_sort=True,
                     center_cols=["Achievement %", "Incentive Tier"],
                     bar_cols=["Gap (Prev Month)", "Incentive Payout"],
                     bar_color={"Gap (Prev Month)": "#f1a0a0", "Incentive Payout": "#c5e07a"},
