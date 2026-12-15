@@ -3468,9 +3468,10 @@ def _nurture_funnel_render(ndf, view="Total"):
 # auto-scheduler), not calls an SGM set up by hand; Disc Call Done, Trial Started
 # and Paid only count leads whose call our system booked. The whole enterprise
 # pipeline is already on AIA Ops (AiA Enterprise: GM x Deal Stage).
-# Rows: Total, We texted first (got our sequence), They texted first (messaged
-# the SGM before we did). Follows the shared Start/End range on the lead's
-# created day (IST). Counts only (no Percentages view).
+# Rows: one per week the leads came in (Mon-Sun IST, last 8 weeks in the Lead
+# From / Lead To range), Total in the footer. Cohort based. Counts only.
+# Disc Call Done = deal entered First Call Done, or Discovery Done or a later working
+# stage (Funnel Sync, 15 Dec). Discovery Call Scheduled alone doesn't count.
 _ENT_FUNNEL_START = pd.Timestamp("2026-12-02")
 
 def _load_ent_funnel():
@@ -3506,27 +3507,42 @@ def _load_ent_funnel():
         return None
 
 def _ent_funnel_render(edf, start=None, end=None):
-    """Enterprise Nurture Funnel: Total, We texted first, They texted first, over
-    leads whose created day falls in the shared Start/End range."""
+    """Enterprise Nurture Funnel (8W): one row per week the leads came in (Mon-Sun,
+    IST), oldest on top, Total in the footer. Cohort based: a lead's later reply,
+    call, trial or payment counts in the week the lead came in, so a week keeps
+    filling in for 8 weeks of follow-up ("wk N of 8"), then it is final. Shows the
+    last 8 weeks inside the Lead From / Lead To range."""
     steps = [("Reached", "reached"), ("Replied", "replied"), ("Disc Call Scheduled", "booked"),
              ("Disc Call Done", "call_done"), ("Trial Started", "trial"), ("Paid", "paid")]
     if edf is None or not len(edf):
-        edf = pd.DataFrame(columns=["day", "they_first"] + [c for _, c in steps])
+        edf = pd.DataFrame(columns=["day"] + [c for _, c in steps])
     if len(edf) and start is not None and end is not None:
         edf = edf[(edf["day"] >= pd.Timestamp(start).normalize()) &
                   (edf["day"] <= pd.Timestamp(end).normalize())]
+    edf = edf.copy()
+    if len(edf):
+        edf["week"] = edf["day"] - pd.to_timedelta(edf["day"].dt.weekday, unit="D")
+        weeks = sorted(edf["week"].unique())[-8:]
+        edf = edf[edf["week"].isin(weeks)]
+    else:
+        weeks = []
+    this_week = pd.Timestamp(_ist_today()) - pd.Timedelta(days=pd.Timestamp(_ist_today()).weekday())
 
     def _row(label, g):
         leads = len(g)
-        r = {"Leads From": (label, "", ""), "Leads": (leads, "cell-zero" if leads == 0 else "", "")}
+        r = {"Week": (label, "", ""), "Leads": (leads, "cell-zero" if leads == 0 else "", "")}
         for name, col in steps:
             n = int(g[col].sum()) if leads else 0
             r[name] = (n, "cell-zero" if n == 0 else "", "")
         return r
 
-    they = edf[edf["they_first"]] if len(edf) else edf
-    we = edf[~edf["they_first"]] if len(edf) else edf
-    rows = [_row("Total", edf), _row("We texted first", we), _row("They texted first", they)]
+    rows = []
+    for w in weeks:
+        w = pd.Timestamp(w)
+        age = int((this_week - w).days // 7) + 1
+        label = w.strftime("%d-%b") + (f" (wk {age} of 8)" if age <= 8 else "")
+        rows.append(_row(label, edf[edf["week"] == w]))
+    rows.append(_row("Total", edf))
 
     cols = list(rows[0].keys())
     disp, class_cols = {}, {}
@@ -3539,8 +3555,8 @@ def _ent_funnel_render(edf, start=None, end=None):
     df = pd.DataFrame(disp)
     hdr_groups = {"Disc Call Scheduled": "hdr-joined", "Disc Call Done": "hdr-acct-light",
                   "Trial Started": "hdr-acct-light", "Paid": "hdr-acct"}
-    return grid_payload_b64(df, "Leads From", autosize=True, center_all=True, no_sort=True, sortable=False,
-                            class_cols=class_cols or None, hdr_class_cols=hdr_groups, total_inline=True)
+    return grid_payload_b64(df, "Week", autosize=True, center_all=True, no_sort=True, sortable=False,
+                            class_cols=class_cols or None, hdr_class_cols=hdr_groups)
 
 def _prep_gm_slots(df):
     """date -> midnight; slots numeric; keep the LATEST snapshot per (date, gm) so a
@@ -8270,22 +8286,22 @@ nurture_tip = ("Nurture Funnel Tracker\n"
 ent_funnel_json=""
 _ENT_DEFAULT_END = _ist_today()
 ent_date_range = [date(2026, 12, 2), _ENT_DEFAULT_END]   # Enterprise Nurture Funnel picker
-ent_funnel_tip = ("Enterprise Nurture Funnel\n"
-               "• What happened to new AiA Enterprise leads in our nurture system\n"
-               "  (created between the Lead From / Lead To dates, from 02 Dec; test\n"
-               "  numbers excluded). The full enterprise pipeline is on AIA Ops.\n"
-               "• We texted first = we sent the first message (WhatsApp template,\n"
-               "  SGM WhatsApp or email). They texted first = the lead messaged the\n"
-               "  SGM before we did.\n"
+ent_funnel_tip = ("Enterprise Nurture Funnel (8W)\n"
+               "• New AiA Enterprise leads in our nurture system, one row per week they\n"
+               "  came in (Mon-Sun), last 8 weeks inside Lead From / Lead To (from 02 Dec;\n"
+               "  test numbers excluded). The full enterprise pipeline is on AIA Ops.\n"
+               "• Cohort based: a reply, call, trial or payment that happens later is\n"
+               "  counted in the week the lead came in. \"wk 3 of 8\" = how far that week\n"
+               "  is into its 8 weeks of follow-up; after week 8 the row is final.\n"
                "• Reached = a WhatsApp landed (AI SDR delivered, or sent from the SGM's\n"
                "  WhatsApp). Leads who texted first count as reached.\n"
-               "• Replied = any reply. For leads who texted first: replied back after\n"
-               "  our first answer.\n"
-               "• Disc Call Scheduled = discovery call booked by our system (AI SDR or the chat auto-scheduler).\n"
-               "  Calls an SGM sets up by hand are not counted.\n"
+               "• Replied = any reply on any channel.\n"
+               "• Disc Call Scheduled = discovery call booked by our system (AI SDR or the\n"
+               "  chat auto-scheduler). Calls an SGM sets up by hand are not counted.\n"
                "• Disc Call Done / Trial Started / Paid = of the calls our system booked:\n"
-               "  the deal ever entered Discovery Call Scheduled, First Call Done or later\n"
-               "  / Product Trial Started or later / First payment received.\n"
+               "  the deal entered First Call Done, or Discovery Done or later (Discovery\n"
+               "  Call Scheduled alone doesn't count) / Product Trial Started or later\n"
+               "  / First payment received.\n"
                "• Updated every 30 min.")
 instant_demo_json=""
 instant_demo_tip = ("Instant Demo Funnel Tracker\n"
