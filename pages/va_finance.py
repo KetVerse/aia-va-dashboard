@@ -74,7 +74,11 @@ Due ±14 Days
 |>
 
 <|part|class_name=chart-card|
-**Revenue Collection Matrix** <|ⓘ|text|hover_text={vaf_collection_tip}|class_name=info-ico|> <span class="coll-tog"><span data-v="vaf_collection" class="on">Amount</span><span data-v="vaf_collection_cust">Customers</span></span>
+**Revenue Collection Matrix** <|ⓘ|text|hover_text={vaf_collection_tip}|class_name=info-ico|> <span class="coll-tog"><span data-v="vaf_collection" class="on">Amount</span><span data-v="vaf_collection_cust">Customers</span></span> <span class="coll-tog"><span data-src="VA" class="on">VA</span><span data-src="AIA">AIA</span></span>
+
+<|part|class_name=gridholder gridholder-vafsrc|
+<|{vaf_coll_src}|text|mode=raw|>
+|>
 
 <|part|class_name=gridholder gridholder-vaf_collection|
 <|{vaf_collection_matrix_json}|text|mode=raw|>

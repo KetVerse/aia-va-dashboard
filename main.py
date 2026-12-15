@@ -317,6 +317,35 @@ _COLL_TOGGLE_SCRIPT = """
     if(f && f.getAttribute("src") !== "/grid/" + b.dataset.v) f.setAttribute("src", "/grid/" + b.dataset.v);
     b.parentNode.querySelectorAll("span").forEach(function(s){ s.classList.toggle("on", s === b); });
   });
+  // VA | AIA source pill: highlight at once, then hand the choice to the server through
+  // the shared ms_bridge input (key "vaf_coll_src"). The server's value is mirrored in the
+  // hidden .gridholder-vafsrc text, which a light timer uses to keep the pill in step
+  // (e.g. after "reset all filters" puts it back on VA).
+  var srcLock = 0;
+  setInterval(function(){
+    if(Date.now() < srcLock) return;
+    var h = document.querySelector(".gridholder-vafsrc");
+    var v = h && (h.textContent || "").trim();
+    if(v !== "VA" && v !== "AIA") return;
+    document.querySelectorAll(".coll-tog span[data-src]").forEach(function(s){
+      var on = s.dataset.src === v;
+      if(s.classList.contains("on") !== on) s.classList.toggle("on", on);
+    });
+  }, 500);
+  document.addEventListener("click", function(e){
+    var b = e.target.closest ? e.target.closest(".coll-tog span[data-src]") : null;
+    if(!b || b.classList.contains("on")) return;
+    srcLock = Date.now() + 6000;
+    b.parentNode.querySelectorAll("span").forEach(function(s){ s.classList.toggle("on", s === b); });
+    try{
+      var host = document.querySelector(".msbridge");
+      var input = host && host.querySelector("input, textarea");
+      if(!input) return;
+      var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(input, "vaf_coll_src|" + JSON.stringify([b.dataset.src]) + "||p" + Date.now());
+      input.dispatchEvent(new Event("input", {bubbles:true}));
+    }catch(err){}
+  });
 })();
 </script>
 """
@@ -2715,7 +2744,15 @@ def _load_mkt_signups():
                     OR EXISTS (SELECT 1 FROM public.aia_memberships m
                                JOIN integ i ON i.company_id = m.company_id
                                WHERE m.user_id = p.user_id)
-                   ) AS integrated
+                   ) AS integrated,
+                   -- deal-stage history (any time, no date window): ever reached
+                   -- Free Trial Activated / Payment Done on the linked HubSpot deal
+                   EXISTS (SELECT 1 FROM public.hubspot_deal_logs h
+                           WHERE h.record_id = p.hs_deal_id
+                             AND h.deal_stage IN ('Free Trial Activated', 'Payment Done')) AS ft_activated,
+                   EXISTS (SELECT 1 FROM public.hubspot_deal_logs h
+                           WHERE h.record_id = p.hs_deal_id
+                             AND h.deal_stage = 'Payment Done') AS paid
             FROM public.aia_user_profiles p
             WHERE p.is_external_signup IS TRUE
               AND p.creation_date IS NOT NULL
@@ -2737,18 +2774,24 @@ def _mkt_signup_render(df, view="Total"):
     if df is not None and len(df):
         d = df.copy()
         d["day"] = pd.to_datetime(d["day"]).dt.normalize()
-        for c in ("connector_downloaded", "invitation_shared", "user_invited"):
-            if c not in d.columns:                # older cached frame without the Mixpanel columns
+        for c in ("connector_downloaded", "invitation_shared", "user_invited",
+                  "ft_activated", "paid"):
+            if c not in d.columns:                # older cached frame without the newer columns
                 d[c] = False
+        _tipf = lambda x: "\n".join(f"{r.phone or '—'} – {r.email or '—'}" for r in x.itertuples())
         for day, g in d.groupby("day"):
             integ = g[g["integrated"]]
+            act = integ[integ["ft_activated"].fillna(False).astype(bool)]   # subset of Total Integrated
+            pdd = integ[integ["paid"].fillna(False).astype(bool)]           # subset of Total Integrated
             by_day[day] = {
                 "s": len(g), "p": int(g["phone_verified"].sum()),
                 "d": int(g["connector_downloaded"].sum()),
                 "c": int(g["connector_signed_in"].sum()), "i": len(integ),
                 "v": int(g["invitation_shared"].sum()), "u": int(g["user_invited"].sum()),
-                "tip": "\n".join(f"{r.phone or '—'} – {r.email or '—'}" for r in integ.itertuples())}
-    empty = {"s": 0, "p": 0, "d": 0, "c": 0, "i": 0, "v": 0, "u": 0, "tip": ""}
+                "a": len(act), "pd": len(pdd),
+                "tip": _tipf(integ), "atip": _tipf(act), "ptip": _tipf(pdd)}
+    empty = {"s": 0, "p": 0, "d": 0, "c": 0, "i": 0, "v": 0, "u": 0, "a": 0, "pd": 0,
+             "tip": "", "atip": "", "ptip": ""}
     pct_view = (view == "Percentages")
 
     def _cell(n, base):
@@ -2759,6 +2802,8 @@ def _mkt_signup_render(df, view="Total"):
         r = {"Day": (label, "", ""), "Signups": (a["s"], "cell-zero" if a["s"] == 0 else "", "")}
         i_cell = _cell(a["i"], a["s"])
         i_cell = (i_cell[0], i_cell[1], a["tip"])
+        a_cell = _cell(a["a"], a["s"]); a_cell = (a_cell[0], a_cell[1], a["atip"])
+        p_cell = _cell(a["pd"], a["s"]); p_cell = (p_cell[0], p_cell[1], a["ptip"])
         if pct_view:
             r["Signup→Phone"]         = _cell(a["p"], a["s"])
             r["Signup→Invite Copied"] = _cell(a["v"], a["s"])
@@ -2766,6 +2811,8 @@ def _mkt_signup_render(df, view="Total"):
             r["Signup→Downloaded"]    = _cell(a["d"], a["s"])
             r["Signup→Connector"]     = _cell(a["c"], a["s"])
             r["Signup→Integrated"]    = i_cell
+            r["Signup→Activated"]     = a_cell
+            r["Signup→Paid"]          = p_cell
         else:
             r["Phone Verified"]       = _cell(a["p"], a["s"])
             r["Invitation Copied"]    = _cell(a["v"], a["s"])
@@ -2773,6 +2820,8 @@ def _mkt_signup_render(df, view="Total"):
             r["Connector Downloaded"] = _cell(a["d"], a["s"])
             r["Connector Signed In"]  = _cell(a["c"], a["s"])
             r["Total Integrated"]     = i_cell
+            r["Activated"]            = a_cell
+            r["Paid"]                 = p_cell
         return r
 
     rows, aggs = [], []
@@ -2780,8 +2829,9 @@ def _mkt_signup_render(df, view="Total"):
         day = today - pd.Timedelta(days=k)
         a = by_day.get(day, empty)
         rows.append(_row(day.strftime("%d %b"), a)); aggs.append(a)
-    tot = {k: sum(a[k] for a in aggs) for k in ("s", "p", "d", "c", "i", "v", "u")}
-    tot["tip"] = "\n".join(a["tip"] for a in aggs if a["tip"])
+    tot = {k: sum(a[k] for a in aggs) for k in ("s", "p", "d", "c", "i", "v", "u", "a", "pd")}
+    for _k in ("tip", "atip", "ptip"):
+        tot[_k] = "\n".join(a[_k] for a in aggs if a[_k])
     rows.append(_row("Total", tot))
 
     cols = list(rows[0].keys())
@@ -2795,7 +2845,9 @@ def _mkt_signup_render(df, view="Total"):
             disp[c + "__tip"] = tpv; tip_cols[c] = c + "__tip"
     return grid_payload_b64(pd.DataFrame(disp), "Day", autosize=True, center_all=True, no_sort=True,
                             sortable=False, class_cols=class_cols or None, tip_cols=tip_cols or None,
-                            heat_cols={"Total Integrated": "green", "Signup→Integrated": "green"})
+                            heat_cols={"Total Integrated": "green", "Signup→Integrated": "green",
+                                       "Activated": "green", "Paid": "green",
+                                       "Signup→Activated": "green", "Signup→Paid": "green"})
 
 # ── WA Agent Reply Tracker (Marketing page) ───────────────────────────────
 # Per exports/GM WhatsApp Agent Data Dictionary for Dashboards.pdf. The GM
@@ -3412,8 +3464,8 @@ def _nurture_funnel_render(ndf, view="Total"):
 # (dtpa9ysZsIbEeoL4): chat milestones from lr_wa_logs / AI SDR - Conversations /
 # bookings, stage milestones from HubSpot stage-entered dates (so a deal that
 # moved on to Discard still counts). This table only counts them.
-# It is a NURTURE funnel: Call Booked = booked by our system (AI SDR / chat
-# auto-scheduler), not calls an SGM set up by hand; DS Call Done, Trial Started
+# It is a NURTURE funnel: Disc Call Scheduled (was "Call Booked") = booked by our system (AI SDR / chat
+# auto-scheduler), not calls an SGM set up by hand; Disc Call Done, Trial Started
 # and Paid only count leads whose call our system booked. The whole enterprise
 # pipeline is already on AIA Ops (AiA Enterprise: GM x Deal Stage).
 # Rows: Total, We texted first (got our sequence), They texted first (messaged
@@ -3456,8 +3508,8 @@ def _load_ent_funnel():
 def _ent_funnel_render(edf, start=None, end=None):
     """Enterprise Nurture Funnel: Total, We texted first, They texted first, over
     leads whose created day falls in the shared Start/End range."""
-    steps = [("Reached", "reached"), ("Replied", "replied"), ("Call Booked", "booked"),
-             ("DS Call Done", "call_done"), ("Trial Started", "trial"), ("Paid", "paid")]
+    steps = [("Reached", "reached"), ("Replied", "replied"), ("Disc Call Scheduled", "booked"),
+             ("Disc Call Done", "call_done"), ("Trial Started", "trial"), ("Paid", "paid")]
     if edf is None or not len(edf):
         edf = pd.DataFrame(columns=["day", "they_first"] + [c for _, c in steps])
     if len(edf) and start is not None and end is not None:
@@ -3485,7 +3537,7 @@ def _ent_funnel_render(edf, start=None, end=None):
             disp[c + "__cls"] = clv
             class_cols[c] = c + "__cls"
     df = pd.DataFrame(disp)
-    hdr_groups = {"Call Booked": "hdr-joined", "DS Call Done": "hdr-acct-light",
+    hdr_groups = {"Disc Call Scheduled": "hdr-joined", "Disc Call Done": "hdr-acct-light",
                   "Trial Started": "hdr-acct-light", "Paid": "hdr-acct"}
     return grid_payload_b64(df, "Leads From", autosize=True, center_all=True, no_sort=True, sortable=False,
                             class_cols=class_cols or None, hdr_class_cols=hdr_groups, total_inline=True)
@@ -3948,8 +4000,8 @@ def _so_split_txt(total, so):
     """'GM assisted 3 · Self onboarded 7' for hover text (total = overall count)."""
     return f"GM assisted {int(total) - int(so)} · Self onboarded {int(so)}"
 
-_SO_NOTE = (f"Self onboarded = first integration within 24h of signup with no GM contact before "
-            f"the signup (manual WhatsApp or a booked call); signups from "
+_SO_NOTE = (f"Self onboarded = first integration within 24h of signup with no GM involvement before "
+            f"it (manual WhatsApp, booked or recorded call, earlier demo, or an older lead); signups from "
             f"{_SO_SPLIT_START.strftime('%d %b %Y')}; earlier leads count as GM assisted.")
 
 def _load_integ_funnel():
@@ -3960,9 +4012,11 @@ def _load_integ_funnel():
     integrate would otherwise be counted as a "new integration" on several days
     (e.g. AJC & Co counted on 06-Aug, 14-Aug AND 17-Sep). MIN() collapses those to the
     account's first-ever integration so the FT trend counts each firm once."""
-    # gm_touch = a GM reached the lead BEFORE the product signup: a manual (non-auto)
-    # outbound WhatsApp (lr_wa_logs) or a booked meeting that started at/before signup
-    # (lr_meetings). Bot messages alone do not count. The lead is matched by EMAIL *and*
+    # gm_touch = a GM was involved BEFORE the account's first integration: a manual
+    # (non-auto) outbound WhatsApp (lr_wa_logs), a booked meeting (lr_meetings) or a
+    # recorded Teams call (ft_calls) that started by then, a GM demo on an earlier day
+    # (demos), or an old lead (a HubSpot deal 24h+ older than the signup, e.g. reassigned
+    # clients). Bot messages alone do not count. The lead is matched by EMAIL *and*
     # PHONE (last 10 digits, from contacts_hs / aia_user_profiles): a lead often fills the
     # ad form with one email and signs up to the product with another, and only the phone
     # ties the two together. Evaluated only for signups on/after the split date (older
@@ -3987,14 +4041,33 @@ def _load_integ_funnel():
         "JOIN public.aia_user_profiles p ON lower(p.email) = lower(o.email) "
         "WHERE length(regexp_replace(coalesce(p.phone,''),'\\D','','g')) >= 10), "
         "t AS (SELECT n.acct, ("
+        # 1a) manual GM WhatsApp before the FIRST INTEGRATION (not just before signup)
         "EXISTS (SELECT 1 FROM ids i JOIN public.lr_wa_logs l "
         "ON (lower(l.lead_email) = i.email OR right(split_part(l.chat_id,'@',1),10) = i.ph) "
         "WHERE i.acct = n.acct AND l.is_outbound AND NOT COALESCE(l.is_auto,false) "
-        "AND l.sent_at < n.su) "
+        "AND l.sent_at < n.ts) "
+        # 1b) a booked meeting that started at/before the first integration
         "OR EXISTS (SELECT 1 FROM ids i JOIN public.lr_meetings m "
         "ON (lower(m.lead_email) = i.email OR right(regexp_replace(m.lead_phone10,'\\D','','g'),10) = i.ph) "
         "WHERE i.acct = n.acct AND m.status IN ('created','updated','done') "
-        "AND m.created_at < n.su AND m.agreed_time <= n.su)) AS gm_touch FROM n) "
+        "AND m.created_at < n.ts AND m.agreed_time <= n.ts) "
+        # 1c) a recorded GM free-trial call (Teams) that started before the first
+        #     integration; ft_calls.\"meeting _start\" is IST text
+        "OR EXISTS (SELECT 1 FROM ids i JOIN public.ft_calls f "
+        "ON (lower(f.poc_email) = i.email "
+        "OR right(regexp_replace(coalesce(f.poc_phone,''),'\\D','','g'),10) = i.ph) "
+        "WHERE i.acct = n.acct AND f.\"meeting _start\" ~ '^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}' "
+        "AND (f.\"meeting _start\"::timestamp AT TIME ZONE 'Asia/Kolkata') <= n.ts) "
+        # 2a) a GM demo on an earlier day than the signup
+        "OR EXISTS (SELECT 1 FROM ids i JOIN public.demos d "
+        "ON (lower(d.login_email) = i.email OR lower(d.dm_email) = i.email) "
+        "WHERE i.acct = n.acct AND d.demo_date < (n.su AT TIME ZONE 'Asia/Kolkata')::date) "
+        # 2b) an OLD LEAD: a HubSpot deal for this person existed 24h+ before the signup
+        #     (the day-level gap makes HubSpot sync delays irrelevant)
+        "OR EXISTS (SELECT 1 FROM ids i JOIN public.hubspot_deal_logs h "
+        "ON (lower(h.login_email) = i.email OR lower(h.poc_email) = i.email) "
+        "WHERE i.acct = n.acct AND h.create_date < n.su - interval '24 hours') "
+        ") AS gm_touch FROM n) "
         "SELECT x.acct, x.ts, x.su, COALESCE(t.gm_touch, false) AS gm_touch "
         "FROM x LEFT JOIN t ON t.acct = x.acct")
     try:
@@ -4209,7 +4282,7 @@ def _reload_data():
     global _RAW_AIA, _RAW_VA, _RAW_LI, _RAW_INC, _RAW_MKT, _RAW_UPL, _RAW_SYN, _RAW_ACT
     global _AIA, _VA, _AIA_LI, _VA_LI, _INCENTIVE_TARGETS, _MKT, _UPL, _SYN, _ACT_EVENTS, _DVIEW_EVENTS, _ENT
     global _EMAIL_ACCT, _ACTIVE_WEEKS, _ACTIVE_WEEKS_UPL, _ACTIVE_WEEKS_SYN, _ACTIVE_WEEKS_EV, _ACCT_DATES, _REAL_DATES, _INTEG_FUNNEL, _ONBOARD_DATES, _ACCT_PHONE, _CONTACT_ID, _INTERNAL_ACCTS, _BILLING_END, _LAST_SYNC, _ACCT_BY_EMAIL, _CBILL, _DB_EVENTS
-    global _RAW_GA, _RAW_CONV, _RAW_CONTACTS, _GA, _CONV, _CONTACTS, _FT_HEALTH_DF, _POCGAP_DF, _aiaBOT, _GM_SLOTS, _WA_LOG, _CLICKS
+    global _RAW_GA, _RAW_CONV, _RAW_CONTACTS, _GA, _CONV, _CONTACTS, _FT_HEALTH_DF, _ENT_FT_DF, _POCGAP_DF, _aiaBOT, _GM_SLOTS, _WA_LOG, _CLICKS
     global _SELF_OB_SESSIONS, _TALLY_CONNECTED, _WA_AGENT_REPLY_LEADS, _INSTANT_DEMO_LEADS, _DATA_VERSION, _MKT_SIGNUPS, _NURTURE_LEADS, _ENT_FUNNEL_LEADS
     _RAW_AIA, _RAW_VA, _RAW_LI, _RAW_INC, _RAW_MKT, _RAW_UPL, _RAW_SYN, _RAW_ACT = _load_all()
     _RAW_GA, _RAW_CONV, _RAW_CONTACTS = _load_signals()
@@ -4275,6 +4348,7 @@ def _reload_data():
     # Tables derived from the data are rebuilt lazily from the NEW data (reset only now,
     # after every source was swapped, so nothing is derived from half-reloaded data).
     _FT_HEALTH_DF = None   # free-trial health table
+    _ENT_FT_DF = None      # enterprise free-trial health table
     _POCGAP_DF = None      # poc_email gap table
     _aiaBOT = None         # AIA Bot data
     try:
@@ -4288,6 +4362,7 @@ def _warm_caches(next_version=False):
     """Pre-build the heavy AIA Ops tables once per data load (here, in the refresh
     thread) so the first user after a refresh doesn't pay ~15-20s for them."""
     for label, fn in (("ft health table", _build_ft_health_df),
+                      ("enterprise ft health table", _build_ent_ft_health_df),
                       ("poc gap table", _build_pocgap_df),
                       ("whatsapp reply events", lambda: _wa_reply_events(_WA_LOG))):
         try:
@@ -4826,6 +4901,72 @@ def _build_ft_health_df():
     return _FT_HEALTH_DF
 
 
+_ENT_FT_DF = None
+_ENT_FT_INCLUDE_PAID = True    # temporary: also show paid Enterprise deals in the FT usage table
+
+@_single_flight
+def _build_ent_ft_health_df():
+    """AiA Enterprise Free Trial Customers Usage & Health: every Enterprise deal with a
+    known ft_start_date and no payment yet, with the SAME 28-day usage streak / Activity
+    Score / FT Active Days as the AIA table. The deal is tied to its product account by
+    login_email_id (filled by the HS Neon Integrations workflow from the HubSpot deal's
+    Login Email ID), falling back to the HubSpot contact's poc_email when that is blank
+    or does not resolve to an account. Cached; rebuilt on data reload."""
+    global _ENT_FT_DF
+    if _ENT_FT_DF is not None:
+        return _ENT_FT_DF
+    e = _ENT
+    if e is None or len(e) == 0 or "ft_start_date" not in e.columns:
+        _ENT_FT_DF = pd.DataFrame()
+        return _ENT_FT_DF
+    base = e[e["ft_start_date"].notna() & e["payment_date"].isna()]
+    if _ENT_FT_INCLUDE_PAID:
+        # Temporary (15 Dec 2026): also list every paid Enterprise deal, even one that
+        # never had an FT start date (they skipped the trial stage), so usage can be
+        # reviewed for paid customers too. Set _ENT_FT_INCLUDE_PAID = False to revert.
+        base = e[(e["ft_start_date"].notna() & e["payment_date"].isna()) | e["payment_date"].notna()]
+    if len(base) == 0:
+        _ENT_FT_DF = pd.DataFrame()
+        return _ENT_FT_DF
+    _ev_lu = _recent_event_lookup()
+    _scores = _activity_scores()
+    today = pd.Timestamp(date.today()).normalize()
+    _ddmy = lambda v: pd.Timestamp(v).strftime("%d-%b-%y") if pd.notna(v) else ""
+    rows = []
+    for _, row in base.iterrows():
+        em_login = _clean_email(row.get("login_email_id"))
+        em_poc = _clean_email(row.get("poc_email"))
+        acct = _EMAIL_ACCT.get(em_login) if em_login else None
+        if acct is None and em_poc:
+            acct = _EMAIL_ACCT.get(em_poc)          # fallback: contact email
+        email = em_login or em_poc
+        active_days, streak, bot_q, bot_u = _usage_28(email, _ev_lu, acct=acct)
+        ftd = row.get("ft_start_date")
+        dur = pd.to_numeric(row.get("ft_duration"), errors="coerce")
+        _streak_ft, _active_ft = _since_ft(streak, ftd, dur, today)
+        fte = (pd.Timestamp(ftd).normalize() + pd.Timedelta(days=int(dur if (pd.notna(dur) and dur > 0) else 7))
+               if pd.notna(ftd) else pd.NaT)
+        expired = bool(pd.notna(fte) and today >= fte)
+        rows.append({
+            "Deal Name": row.get("deal_name", ""),
+            "record_id": row.get("record_id", ""),
+            "GM": row.get("deal_owner", ""),
+            "Stage": row.get("deal_stage", ""),
+            "FT Start Date": _ddmy(ftd),
+            "FT End Date": _ddmy(fte),
+            "__ftendcls": ("cell-orange" if (expired and pd.isna(row.get("payment_date"))) else ""),
+            "FT Active Days": _active_ft,
+            "__botTip": (f"Bot Queries: {bot_q} · Bot Uploads: {bot_u}" if (bot_q or bot_u) else ""),
+            "Activity Score": int(_scores.get(acct, 0)) if acct else 0,
+            "Product Account": ("Linked" if acct else "Not found"),
+            "__acctTip": (f"Matched on {'login email' if (em_login and _EMAIL_ACCT.get(em_login)) else 'contact email'}: {email}"
+                          if acct else (f"No product account for {email}" if email else "No login email or contact email on the deal")),
+            "Usage Streak Last 28D (desc)": streak,
+        })
+    _ENT_FT_DF = pd.DataFrame(rows)
+    return _ENT_FT_DF
+
+
 @_single_flight
 def _build_pocgap_df():
     """poc_email fallback gap table (AIA Ops): AIA deals whose login_email_id does
@@ -5018,27 +5159,29 @@ _ENT_GROUPS = [
     # YTRO is dated on create_date (a deal is in YTRO from the moment it exists),
     # not ytro_date: the Nov deals were all moved into this pipeline on 02 Dec, so
     # their ytro_date is 02 Dec and would make Prospecting count every deal that day.
+    # Revised 15 Dec 2026: First Call Done / Disc. Call Scheduled move into Prospecting;
+    # Discovery Done, Trial Started and Training Completed are one column each; Won is
+    # now just Payment Done. Dropped: Feasibility Checked, Value Msg Sent, Eng Timeline
+    # Approved, Implementation Started, Go-live Done.
     ("Prospecting", [("YTRO", "YTRO", "create_date"),
                      ("DNP", "DNP", "dnp_date"),
-                     ("CBR", "CBR", "cbr_date")]),
-    ("Discovery",   [("First Call Done", "First Call Done", "first_call_date"),
-                     ("Discovery Call Scheduled", "Disc. Call Scheduled", "disc_scheduled_date"),
-                     ("Discovery Done", "Discovery Done", "disc_done_date"),
-                     ("Product feasibility checked", "Feasibility Checked", "feasibility_date")]),
-    ("Evaluation",  [("Product Trial Started", "Trial Started", "ft_start_date"),
-                     ("Product training Completed", "Training Completed", "trg_done_date"),
-                     ("Value message Sent", "Value Msg Sent", "value_msg_date"),
-                     ("Engineering Timeline Approved", "Eng Timeline Approved", "eng_timeline_date")]),
+                     ("CBR", "CBR", "cbr_date"),
+                     ("First Call Done", "First Call Done", "first_call_date"),
+                     ("Discovery Call Scheduled", "Disc. Call Scheduled", "disc_scheduled_date")]),
+    ("Discovery Done",     [("Discovery Done", "Discovery Done", "disc_done_date")]),
+    ("Trial Started",      [("Product Trial Started", "Trial Started", "ft_start_date")]),
+    ("Training Completed", [("Product training Completed", "Training Completed", "trg_done_date")]),
     ("Proposal",    [("Quotation Sent", "Quotation Sent", "quotation_date")]),
-    ("Won",         [("First payment received", "First Payment", "payment_date"),
-                     ("Implementation Started", "Implementation Started", "implementation_date"),
-                     ("Go-live and handover Completed", "Go-live Done", "golive_date")]),
+    ("Payment Done", [("First payment received", "Payment Done", "payment_date")]),
     ("Lost",        [("Out of Scope", "Out of Scope", "out_of_scope_date"),
                      ("Closed Lost", "Closed Lost", "closed_lost_date"),
                      ("Parked", "Parked", "parked_date"),
                      ("Discard", "Discard", "discard_date")]),
 ]
 _ENT_GROUP_NAMES = [g for g, _ in _ENT_GROUPS]
+# A column that is a single stage with the same name (e.g. "Trial Started") needs
+# no "(stage list)" sub-header and no per-stage hover split.
+_ENT_SINGLE = {g for g, st in _ENT_GROUPS if len(st) == 1 and st[0][1] == g}
 
 def _ent_grid(df, s, e):
     """Enterprise GM x stage-group grid, everything dated on the top date filter:
@@ -5050,7 +5193,7 @@ def _ent_grid(df, s, e):
     if df is None or len(df) == 0:
         return grid_payload_b64(pd.DataFrame())
     rows = []
-    tip_keys = {g: f"__tip{g}" for g in _ENT_GROUP_NAMES}
+    tip_keys = {g: f"__tip{g}" for g in _ENT_GROUP_NAMES if g not in _ENT_SINGLE}
     stage_tot = {g: {short: 0 for _, short, _ in st} for g, st in _ENT_GROUPS}
     for owner in sorted(df["deal_owner"].unique()):
         o = df[df["deal_owner"] == owner]
@@ -5063,31 +5206,35 @@ def _ent_grid(df, s, e):
                 stage_tot[g][short] += n
                 if n: parts.append(f"{short} {n}")
             rd[g] = len(ids)
-            rd[tip_keys[g]] = " · ".join(parts)
+            if g in tip_keys:
+                rd[tip_keys[g]] = " · ".join(parts)
         if any(rd[k] for k in ["Leads"] + _ENT_GROUP_NAMES):
             rows.append(rd)
     gm = pd.DataFrame(rows, columns=["GM", "Leads"] + _ENT_GROUP_NAMES + list(tip_keys.values()))
     if len(gm):
         tot = gm.select_dtypes("number").sum().to_dict(); tot["GM"] = "Total"
-        for g in _ENT_GROUP_NAMES:
+        for g in tip_keys:
             tot[tip_keys[g]] = " · ".join(f"{k} {v}" for k, v in stage_tot[g].items() if v)
         gm = pd.concat([gm, pd.DataFrame([tot])], ignore_index=True)
     # Header shows the group name plus its HubSpot stages in brackets underneath, so
     # nobody has to guess what "Lost" or "Prospecting" contains. (Header cells render
     # as HTML; the sub-line wraps and is small / normal-case.)
     def _hdr(g, st):
+        if g in _ENT_SINGLE:
+            return g
         sub = ", ".join(short for _, short, _ in st)
         return (f'{g}<span style="display:block;white-space:normal;font-weight:400;'
                 f'text-transform:none;letter-spacing:0;font-size:10px;line-height:1.25;'
                 f'opacity:.9">({sub})</span>')
     disp = {g: _hdr(g, st) for g, st in _ENT_GROUPS}
-    htips = {disp[g]: "Stages: " + ", ".join(short for _, short, _ in st) + ". Hover a cell for the split."
+    htips = {disp[g]: (f"Deals that entered {g} in the date range." if g in _ENT_SINGLE else
+                       "Stages: " + ", ".join(short for _, short, _ in st) + ". Hover a cell for the split.")
              for g, st in _ENT_GROUPS}
     htips["Leads"] = "Enterprise deals created in the date range"
     gm = gm.rename(columns=disp)
     return grid_payload_b64(gm, "GM", sort_default_col="Leads", fixed=True, blank_zeros=True,
                             autosize=True, header_tips=htips,
-                            tip_cols={disp[g]: k for g, k in tip_keys.items()})
+                            tip_cols={disp[g]: k for g, k in tip_keys.items()})  # single-stage columns have no split
 
 @_shared_build("aia_ops")
 def _aia_ops_refresh(state):
@@ -5472,6 +5619,29 @@ def _aia_ops_refresh(state):
     _ent = _ENT
     if _o:    _ent = _ent[_ent["deal_owner"].isin(_o)]
     state.aia_ent_json = _ent_grid(_ent, s, e)
+
+    # ── AiA Enterprise: Free Trial Customers Usage & Health ──
+    # Current-status table (no date range), like the AIA one; Deal Owner filter applies.
+    _eft = _build_ent_ft_health_df()
+    if _eft is None or len(_eft) == 0:
+        state.aia_ent_ft_json = grid_payload_b64(pd.DataFrame())
+    else:
+        if _o:
+            _eft = _eft[_eft["GM"].isin(_o)]
+        _k = pd.to_datetime(_eft["FT Start Date"], format="%d-%b-%y", errors="coerce")
+        _eft = (_eft.assign(__k=_k).sort_values("__k", ascending=False, na_position="last")
+                    .drop(columns="__k").reset_index(drop=True))
+        _eft.insert(0, "Sl no", range(1, len(_eft) + 1))
+        state.aia_ent_ft_json = grid_payload_b64(
+            _eft, no_sort=True, rownum_col="Sl no",
+            col_w={"Deal Name": 300},
+            streak_cols=["Usage Streak Last 28D (desc)"],
+            center_cols=["FT Start Date", "FT End Date", "Product Account"],
+            date_cols=["FT Start Date", "FT End Date"],
+            heat_cols={"FT Active Days": "green", "Activity Score": "blue"},
+            class_cols={"FT End Date": "__ftendcls"},
+            tip_cols={"FT Active Days": "__botTip", "Product Account": "__acctTip"},
+            link_cols={"Deal Name": ("record_id", "https://app-na2.hubspot.com/contacts/39668252/record/0-3/")})
 
     # UTM cohort
     rows2 = []
@@ -7504,19 +7674,37 @@ def _vaf_refresh(state):
     today = pd.Timestamp(date.today())
     df = _VA.copy()
     li = _VA_LI.copy()
+    # Revenue Collection Matrix source toggle (VA | AIA). The Deal Name / Line Item /
+    # Recurring Type filters follow the toggle: with VA on they filter this whole page
+    # (as always); with AIA on they list AIA values and filter ONLY the collection
+    # matrix, so the VA cards / matrices above stay unfiltered.
+    _aia_src = (state.vaf_coll_src == "AIA")
+    _s_deal, _s_li, _s_rt = (_sel(state.vaf_selected_deal), _sel(state.vaf_selected_line_item),
+                             _sel(state.vaf_selected_rectype))
     # Deal Name + Line Item Name filters
-    _vd = _sel(state.vaf_selected_deal)
+    _vd = [] if _aia_src else _s_deal
     if _vd:
         # Deal Name list comes from the line-item table (the matrix source)
         li = li[li["deal_name"].isin(_vd)]
         df = df[df["record_id"].isin(li["record_id"])]
-    _vli = _sel(state.vaf_selected_line_item)
+    _vli = [] if _aia_src else _s_li
     if _vli and "line_item_name" in li.columns:
         li = li[li["line_item_name"].isin(_vli)]
         df = df[df["record_id"].isin(li["record_id"])]
-    _vrt = _sel(state.vaf_selected_rectype)   # Recurring Type filter (line-item level)
+    _vrt = [] if _aia_src else _s_rt   # Recurring Type filter (line-item level)
     if _vrt and "recurring_type" in li.columns:
         li = li[li["recurring_type"].isin(_vrt)]
+    # Line items feeding the Revenue Collection Matrix: the filtered VA lines, or every
+    # AIA line (all modules) narrowed by the same three filters when AIA is on.
+    _coll_li = li
+    if _aia_src:
+        _coll_li = _AIA_LI.copy()
+        if _s_deal:
+            _coll_li = _coll_li[_coll_li["deal_name"].isin(_s_deal)]
+        if _s_li and "line_item_name" in _coll_li.columns:
+            _coll_li = _coll_li[_coll_li["line_item_name"].isin(_s_li)]
+        if _s_rt and "recurring_type" in _coll_li.columns:
+            _coll_li = _coll_li[_coll_li["recurring_type"].isin(_s_rt)]
 
     paid = df[df["payment_date"].notna()]
     # Total Customers — every paid customer, churned included.
@@ -7678,8 +7866,8 @@ def _vaf_refresh(state):
     # Both views are built here; the card's Amount | Customers switch is client-side
     # (see _COLL_TOGGLE_SCRIPT) and only swaps which grid the iframe shows.
     _cl = pd.DataFrame()
-    if len(li) > 0 and "refund_given" in li.columns:
-        _cl = li[li["refund_given"].ne(True) & li["billing_start_date"].notna()].copy()
+    if len(_coll_li) > 0 and "refund_given" in _coll_li.columns:
+        _cl = _coll_li[_coll_li["refund_given"].ne(True) & _coll_li["billing_start_date"].notna()].copy()
         _cl["_bm"] = _cl["billing_start_date"].dt.to_period("M")
         _cl["_cm"] = _cl["date_paid"].dt.to_period("M")
         # Same rule as the Revenue Matrix: monthly billing stores a per-month unit_price,
@@ -7695,35 +7883,41 @@ def _vaf_refresh(state):
             _hi = max(_cpaid["_bm"].max(), _cpaid["_cm"].max(), _cur_per)
             _full = pd.period_range(_lo, _hi, freq="M")
             _lab = [p.strftime("%b %y") for p in _full]
+            # Rows (billing months) run to the latest billing month, which can be in the
+            # future for advance payments; columns (collection months) stop at the latest
+            # month with a payment or the current month, so no empty future column.
+            _chi = max(_cpaid["_cm"].max(), _cur_per)
+            _cfull = pd.period_range(_lo, _chi, freq="M")
+            _clab = [p.strftime("%b %y") for p in _cfull]
             _vcol, _fn = ("record_id", "nunique") if _ccust else ("_amt", "sum")
             _piv = (_cpaid.groupby(["_bm", "_cm"])[_vcol].agg(_fn)
-                    .unstack("_cm").reindex(index=_full, columns=_full).fillna(0))
-            _ctot = _cpaid.groupby("_cm")[_vcol].agg(_fn).reindex(_full, fill_value=0)
+                    .unstack("_cm").reindex(index=_full, columns=_cfull).fillna(0))
+            _ctot = _cpaid.groupby("_cm")[_vcol].agg(_fn).reindex(_cfull, fill_value=0)
             # Split each collection month by billing month: same month / earlier / later
             # (later = collected in advance). Computed on the raw lines so Customers view
             # counts distinct deals in each bucket.
             def _bucket(mask):
                 return (_cpaid[mask].groupby("_cm")[_vcol].agg(_fn)
-                        .reindex(_full, fill_value=0).tolist())
+                        .reindex(_cfull, fill_value=0).tolist())
             _same = _bucket(_cpaid["_bm"] == _cpaid["_cm"])
             _prev = _bucket(_cpaid["_bm"] < _cpaid["_cm"])
             _adv  = _bucket(_cpaid["_bm"] > _cpaid["_cm"])
             _body = _piv.copy()
             _body.index = pd.Index(_lab, name="Billing Month")
-            _body.columns = _lab
+            _body.columns = _clab
             _coll_df = _body.reset_index()
             _memo = pd.DataFrame([
                 ["Total Collected"] + list(_ctot.values),
                 ["Collected this month"] + _same,
                 ["Previous month collection"] + _prev,
                 ["Accrued collection"] + _adv,
-            ], columns=["Billing Month"] + _lab)
+            ], columns=["Billing Month"] + _clab)
             _coll_df = pd.concat([_coll_df, _memo], ignore_index=True)
-            for _c in _lab:
+            for _c in _clab:
                 _coll_df[_c] = pd.to_numeric(_coll_df[_c]).round(0).astype(int)
-            _coll_heat = {c: "green" for c in _lab}
+            _coll_heat = {c: "green" for c in _clab}
             _coll_cw = {"Billing Month": 185}
-            for _c in _lab:
+            for _c in _clab:
                 _coll_cw[_c] = 120
         setattr(state, _attr, (grid_payload_b64(
             _coll_df, total_id_col="Billing Month", blank_zeros=True, no_sort=True, sortable=False,
@@ -7871,7 +8065,7 @@ aia_channel_pie_json = ""
 aia_channel_filter = "All"; aia_channel_order = []; aia_filter_label = ""
 aia_channel_click = ""; aia_channel_click_last = ""
 aia_gm_json=""; aia_utm_json=""; aia_incentive_json=""; aia_ft_json=""; aia_pocgap_json=""
-aia_ent_json=""
+aia_ent_json=""; aia_ent_ft_json=""
 aia_discard_df=pd.DataFrame(); aia_lost_df=pd.DataFrame(); aia_parked_df=pd.DataFrame()
 
 # Page 2
@@ -7946,15 +8140,22 @@ aia_pocgap_tip = ("Deals with a wrong/blank Login Email, plus signups with no re
 aia_ent_tip = ("HubSpot AiA Enterprise pipeline.\n"
                "• Leads = Enterprise deals created in the date range\n"
                "• Stage columns = deals that entered that stage group in the date range (HubSpot 'Date entered'), so a deal can appear in more than one column\n"
-               "• Groups: Prospecting (YTRO, DNP, CBR) · Discovery (First Call Done, Disc. Call Scheduled, Discovery Done, Feasibility Checked) · Evaluation (Trial Started, Training Completed, Value Msg Sent, Eng Timeline Approved) · Proposal (Quotation Sent) · Won (First Payment, Implementation Started, Go-live Done) · Lost (Out of Scope, Closed Lost, Parked, Discard)\n"
+               "• Columns: Prospecting (YTRO, DNP, CBR, First Call Done, Disc. Call Scheduled) · Discovery Done · Trial Started · Training Completed · Proposal (Quotation Sent) · Payment Done (first payment received) · Lost (Out of Scope, Closed Lost, Parked, Discard)\n"
                "• Hover a cell for the per-stage split. Deal Owner filter applies.")
+aia_ent_ft_tip = ("AiA Enterprise deals in a free trial (trial started, not yet paid), with their product usage. For now paid deals are listed too (Stage shows First payment received); paid deals that skipped the trial have no FT dates.\n"
+                  "• Linked to the product account by the deal's Login Email ID; if that is blank or unknown, the HubSpot contact email is used\n"
+                  "• Product Account = Not found means no product account matches either email, so usage shows 0 (hover for the email checked)\n"
+                  "• FT Active Days = days with real product activity inside the trial window (FT start to FT end, 7 days at most)\n"
+                  "• FT End Date = FT start + trial duration (7 days if the deal has none); amber once the trial has ended\n"
+                  "• Usage Streak and Activity Score cover the last 28 days (left = today)\n"
+                  "• Date range does not apply, this is the current status. Deal Owner filter applies.")
 aia_incentive_tip = ("Achievement % = Revenue (or Customers, per GM's target type) ÷ Adjusted Target\n"
                       "Adjusted Target = Base Target + any gap carried forward from last month")
 aia_ft_trend_tip = ("• Leads = deals created that day\n"
                     "• FT Started = first-ever successful integration per account (internal excluded), counted on that day\n"
                     "• Activated = of those, accounts with 2+ real-usage days (green/amber) in the last 28\n"
                     "• Dark part of a bar = Self onboarded (first integration within 24h of signup and no GM "
-                    "WhatsApp or booked call before the signup; signups from "
+                    "involvement before it: WhatsApp, booked/recorded call, earlier demo or an older lead; signups from "
                     + _SO_SPLIT_START.strftime("%d %b %Y") + "); the rest is GM assisted")
 vaf_rev_tip = ("Revenue Matrix (₹)\n"
                "• Cohort Spread: Based on MRR + one-time revenue\n"
@@ -7965,6 +8166,8 @@ vaf_ret_tip = ("Customer Retention Matrix\n"
                "• Total Recurring: Sum of recurring + one-time customers\n"
                "• Pending Collections: Customers with a renewal due but not paid, counted each uncollected billing month up to now (one-time, churned & AM-parked excluded)")
 vaf_collection_tip = ("Revenue Collection Matrix\n"
+                      "• VA | AIA toggle: VA payments (default) or every AIA payment (all modules)\n"
+                      "• The Deal Name, Line Item and Recurring Type filters follow the toggle. With AIA on they list AIA values and filter only this matrix; the cards and matrices above keep showing VA\n"
                       "• Rows: billing month\n"
                       "• Columns: month the payment was collected\n"
                       "• Toggle: Amount (₹) or Customers (distinct deals)\n"
@@ -8023,7 +8226,8 @@ mkt_signup_tip = ("Marketing Page Signup Tracker\n"
                "• Connector Downloaded = downloaded the Tally connector (Mixpanel).\n"
                "• Connector Signed In = their Tally connector has signed in.\n"
                "• Total Integrated = they have an active Tally integration.\n"
-               "• Hover Total Integrated for each user's phone and email.\n"
+               "• Activated / Paid = of the Total Integrated, their HubSpot deal has ever reached Free Trial Activated / Payment Done (no date window).\n"
+               "• Hover Total Integrated, Activated or Paid for each user's phone and email.\n"
                "• Source: product users mirrored hourly to Supabase + Mixpanel events (live), refreshed every 30 minutes (8am to 7pm IST).")
 self_ob_tip = ("WA Self Onboarding Tracker\n"
                "• Each row = the day a lead first messaged the WhatsApp bot.\n"
@@ -8077,9 +8281,9 @@ ent_funnel_tip = ("Enterprise Nurture Funnel\n"
                "  WhatsApp). Leads who texted first count as reached.\n"
                "• Replied = any reply. For leads who texted first: replied back after\n"
                "  our first answer.\n"
-               "• Call Booked = booked by our system (AI SDR or the chat auto-scheduler).\n"
+               "• Disc Call Scheduled = discovery call booked by our system (AI SDR or the chat auto-scheduler).\n"
                "  Calls an SGM sets up by hand are not counted.\n"
-               "• DS Call Done / Trial Started / Paid = of the calls our system booked:\n"
+               "• Disc Call Done / Trial Started / Paid = of the calls our system booked:\n"
                "  the deal ever entered Discovery Call Scheduled, First Call Done or later\n"
                "  / Product Trial Started or later / First payment received.\n"
                "• Updated every 30 min.")
@@ -8141,6 +8345,7 @@ vaf_rectype_list = sorted(_VA_LI["recurring_type"].dropna().unique().tolist()) i
 vaf_line_item_list = (sorted(_VA_LI["line_item_name"].dropna().unique().tolist())
                       if "line_item_name" in _VA_LI.columns else [])
 vaf_selected_deal=[]; vaf_selected_line_item=[]; vaf_selected_rectype=[]
+vaf_coll_src="VA"   # Revenue Collection Matrix source toggle (VA | AIA pill)
 vaf_kpi_active=0; vaf_kpi_refunds=0; vaf_kpi_revenue="₹0"; vaf_kpi_revenue_exact="₹0"; vaf_kpi_mrr="₹0"; vaf_kpi_mrr_exact="₹0"; vaf_kpi_due_14d=0
 vaf_revenue_matrix_json=""; vaf_retention_matrix_json=""; vaf_collection_matrix_json=""; vaf_collection_cust_json=""
 vaf_revenue_trend_df=pd.DataFrame(); vaf_renewal_json=""
@@ -8264,6 +8469,15 @@ def on_va_filter_change(state):
         _mark_stale(state, "mkt", "aiabot")
 def on_vaf_filter_change(state):
     with _perf("filter: VA Finance"):
+        _vaf_refresh(state); _sync_ms(state)
+def on_vaf_coll_src(state):
+    """VA | AIA pill on the Revenue Collection Matrix (click -> ms_bridge -> here). The
+    three filters hold values for ONE source only (VA deals vs AIA deals), so they
+    reset on every switch."""
+    if state.vaf_coll_src not in ("VA", "AIA"):
+        state.vaf_coll_src = "VA"
+    state.vaf_selected_deal = []; state.vaf_selected_line_item = []; state.vaf_selected_rectype = []
+    with _perf("filter: VA Finance source toggle"):
         _vaf_refresh(state); _sync_ms(state)
 # Single-box date-range pickers (AIA/VA Ops): split the [start, end] list back into
 # the existing start/end vars, mirror to the linked page's picker, then reuse the
@@ -8431,14 +8645,26 @@ def _sync_ms_all(state):
     state.aiabot_cohort_view_ms    = _ms_json(aiabot_cohort_view_list, state.aiabot_cohort_view)
 
     # VA Deal Name options depend on the selected Recurring Type(s)
+    # The Deal Name / Line Item / Recurring Type lists follow the Revenue Collection
+    # Matrix source toggle: AIA deal names only appear while AIA is on.
+    _vsrc = _AIA_LI if state.vaf_coll_src == "AIA" else _VA_LI
     _vrt = _sel(state.vaf_selected_rectype)
-    if _vrt and "recurring_type" in _VA_LI.columns:
-        va_deal_lov = sorted(_VA_LI[_VA_LI["recurring_type"].isin(_vrt)]["deal_name"].dropna().unique().tolist())
+    if _vrt and "recurring_type" in _vsrc.columns:
+        va_deal_lov = sorted(_vsrc[_vsrc["recurring_type"].isin(_vrt)]["deal_name"].dropna().unique().tolist())
+    elif state.vaf_coll_src == "AIA":
+        va_deal_lov = sorted(_vsrc["deal_name"].dropna().unique().tolist())
     else:
         va_deal_lov = vaf_deal_list
+    if state.vaf_coll_src == "AIA":
+        _va_rt_lov = (sorted(_vsrc["recurring_type"].dropna().unique().tolist())
+                      if "recurring_type" in _vsrc.columns else [])
+        _va_li_lov = (sorted(_vsrc["line_item_name"].dropna().unique().tolist())
+                      if "line_item_name" in _vsrc.columns else [])
+    else:
+        _va_rt_lov, _va_li_lov = vaf_rectype_list, vaf_line_item_list
     state.vaf_deal_ms       = _ms_json(va_deal_lov, state.vaf_selected_deal)
-    state.vaf_rectype_ms    = _ms_json(vaf_rectype_list,   state.vaf_selected_rectype)
-    state.vaf_line_item_ms  = _ms_json(vaf_line_item_list, state.vaf_selected_line_item)
+    state.vaf_rectype_ms    = _ms_json(_va_rt_lov,  state.vaf_selected_rectype)
+    state.vaf_line_item_ms  = _ms_json(_va_li_lov,  state.vaf_selected_line_item)
 
 
 def on_ms_change(state):
@@ -8455,6 +8681,11 @@ def on_ms_change(state):
         if not isinstance(sel, list):
             return
     except Exception:
+        return
+    if key == "vaf_coll_src":
+        # VA | AIA pill (not a multi-select, but it rides the same bridge)
+        state.vaf_coll_src = sel[0] if sel and sel[0] in ("VA", "AIA") else "VA"
+        on_vaf_coll_src(state)
         return
     if key not in _MS_DISPATCH:
         return
@@ -8569,6 +8800,7 @@ def on_reset_filters(state, *_):
     state.mkt_channel_filter = "All"; state.mkt_filter_label = ""
     # VA Finance
     state.vaf_selected_deal  = []; state.vaf_selected_line_item = []; state.vaf_selected_rectype = []
+    state.vaf_coll_src = "VA"
     state.vaf_tat_deal = []; state.vaf_tat_stage = []; state.vaf_tat_am = []; state.vaf_tat_owner = []; state.vaf_tat_status = []
     _refresh_all(state)
 

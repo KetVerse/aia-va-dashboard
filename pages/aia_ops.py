@@ -92,6 +92,15 @@ Refunds
 |>
 
 <|part|class_name=chart-card|
+**AiA Enterprise: Free Trial Customers Usage & Health** <|ⓘ|text|hover_text={aia_ent_ft_tip}|class_name=info-ico|>
+
+<|part|class_name=gridholder gridholder-aia_ent_ft|
+<|{aia_ent_ft_json}|text|mode=raw|>
+|>
+<iframe src="/grid/aia_ent_ft" class="grid-frame" style="width:100%;height:360px;border:none;"></iframe>
+|>
+
+<|part|class_name=chart-card|
 **GM Performance**
 
 <|part|class_name=gridholder gridholder-aia_gm|
