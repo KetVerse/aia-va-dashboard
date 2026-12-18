@@ -6169,8 +6169,10 @@ def _cs_refresh(state):
         int_due    = c[(c["module_type"]=="AIA Paid") & c["payment_date"].notna()
                        & c["activation_date"].isna() & c["adopted_date"].isna()
                        & ~c["deal_stage"].isin(_excl_uc)]["record_id"].nunique()
-        int_failed = mod[mod["deal_stage"]=="Integration Failed"]["record_id"].nunique()
-        integrated = mod[mod["deal_stage"]=="Integration Done"]["record_id"].nunique()
+        # AIA Paid table: every stage column is scoped to cp (AIA Paid + payment date)
+        # so the columns add up to the "AIA Paid" count (GST Paid deals are excluded).
+        int_failed = cp[cp["deal_stage"]=="Integration Failed"]["record_id"].nunique()
+        integrated = cp[cp["deal_stage"]=="Integration Done"]["record_id"].nunique()
         # Renewals Collected (MTD): ₹ collected from every Renewal line item of this
         # CSM's deals with date_paid in the current month. NOT de-duped by deal — a
         # deal that pays twice this month (e.g. clearing last month's overdue AND the
@@ -6205,10 +6207,9 @@ def _cs_refresh(state):
             "Int Failed":int(int_failed),
             "Integrated":int(integrated),
             "Product Blocked":   cp[cp["deal_stage"]=="Product Blocked"]["record_id"].nunique(),
-            "Ready for Renewal": c[
-                (c["deal_stage"]=="Ready for Renewal") &
-                (c["billing_cycle"]=="Monthly" if "billing_cycle" in c.columns else False) &
-                c["module_type"].notna()
+            "Ready for Renewal": cp[
+                (cp["deal_stage"]=="Ready for Renewal") &
+                (cp["billing_cycle"]=="Monthly" if "billing_cycle" in cp.columns else False)
             ]["record_id"].nunique(),
             "Paid/Renewed": c[
                 (c["module_type"]=="AIA Paid") &
@@ -6219,7 +6220,7 @@ def _cs_refresh(state):
             "Renewals Collected ₹ (MTD)": round(_ren_total),
             "Renewals Collected Deals": "\n".join(_ren_deals),   # hidden — tooltip source
             "CS Parked": cp[cp["deal_stage"]=="CS Parked"]["record_id"].nunique(),
-            "Churned":   c[c["deal_stage"]=="Churned"]["record_id"].nunique(),
+            "Churned":   cp[cp["deal_stage"]=="Churned"]["record_id"].nunique(),
         })
         idr = _idrfr(c)
         h  = hdf[hdf["cs_owner"]==csm] if len(hdf) else hdf
