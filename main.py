@@ -5823,11 +5823,19 @@ def _aia_ops_refresh(state):
                 else:                tier = "Accelerated (>130%)"
                 mult   = 1.3 if ach > 1.30 else (1.0 if ach >= 0.70 else 0)
                 rate_r = 0.39 if ach > 1.30 else (0.30 if ach >= 0.70 else 0)
-                aia_inc = (sum(r["mrr"] * mult if r["billing_frequency"] == "annually" else r["mrr"] * rate_r
+                # Payout rate on MRR by billing frequency: annual = mult (1.0 / 1.3),
+                # quarterly = 0.50 flat (no accelerated step-up), everything else = 0.30 (0.39 accelerated).
+                rate_q = 0.50 if ach >= 0.70 else 0
+                def _aia_rate(freq):
+                    f = str(freq or "").strip().lower()
+                    return mult if f == "annually" else (rate_q if f == "quarterly" else rate_r)
+                def _va_rate(term):
+                    t = float(term or 1)
+                    return mult if t == 12 else (rate_q if t == 3 else rate_r)
+                aia_inc = (sum(r["mrr"] * _aia_rate(r["billing_frequency"])
                                for _, r in aia_li_n.iterrows()) if mult > 0 and len(aia_li_n) else 0)
                 gst_inc = gst_li_n["mrr"].sum() * mult if len(gst_li_n) else 0
-                va_inc  = (sum((r["unit_price"] / max(float(r["term"] or 1), 1)) *
-                               (mult if float(r["term"] or 1) == 12 else rate_r)
+                va_inc  = (sum((r["unit_price"] / max(float(r["term"] or 1), 1)) * _va_rate(r["term"])
                                for _, r in va_li_n.iterrows()) if mult > 0 and len(va_li_n) else 0)
                 inc_rows.append({
                     "GM":               gm,
@@ -8167,7 +8175,8 @@ aia_ent_ft_tip = ("AiA Enterprise deals in a free trial (trial started, not yet 
                   "• Usage Streak and Activity Score cover the last 28 days (left = today)\n"
                   "• Date range does not apply, this is the current status. Deal Owner filter applies.")
 aia_incentive_tip = ("Achievement % = Revenue (or Customers, per GM's target type) ÷ Adjusted Target\n"
-                      "Adjusted Target = Base Target + any gap carried forward from last month")
+                      "Adjusted Target = Base Target + any gap carried forward from last month\n"
+                      "Payout rate on MRR (base): Annual 1.0x · Quarterly 0.5x · Monthly and others 0.3x")
 aia_ft_trend_tip = ("• Leads = deals created that day\n"
                     "• FT Started = first-ever successful integration per account (internal excluded), counted on that day\n"
                     "• Activated = of those, accounts with 2+ real-usage days (green/amber) in the last 28\n"
