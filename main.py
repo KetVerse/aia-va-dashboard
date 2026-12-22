@@ -5821,11 +5821,13 @@ def _aia_ops_refresh(state):
                 elif ach < 0.70:     tier = "Under (<70%)"
                 elif ach <= 1.30:    tier = "Base (70-130%)"
                 else:                tier = "Accelerated (>130%)"
-                mult   = 1.3 if ach > 1.30 else (1.0 if ach >= 0.70 else 0)
-                rate_r = 0.39 if ach > 1.30 else (0.30 if ach >= 0.70 else 0)
-                # Payout rate on MRR by billing frequency: annual = mult (1.0 / 1.3),
-                # quarterly = 0.50 flat (no accelerated step-up), everything else = 0.30 (0.39 accelerated).
-                rate_q = 0.50 if ach >= 0.70 else 0
+                # Payout rate on MRR = base rate x step-up. Base rate by billing frequency:
+                # annual 1.0, quarterly 0.5, everything else 0.30. Step-up is 1x in the
+                # Base tier and 2x when Accelerated (>130%); 0 when Under (<70%).
+                step   = 2.0 if ach > 1.30 else (1.0 if ach >= 0.70 else 0)
+                mult   = 1.0 * step          # annual / GST
+                rate_q = 0.50 * step         # quarterly
+                rate_r = 0.30 * step         # monthly and other frequencies
                 def _aia_rate(freq):
                     f = str(freq or "").strip().lower()
                     return mult if f == "annually" else (rate_q if f == "quarterly" else rate_r)
@@ -8176,7 +8178,8 @@ aia_ent_ft_tip = ("AiA Enterprise deals in a free trial (trial started, not yet 
                   "• Date range does not apply, this is the current status. Deal Owner filter applies.")
 aia_incentive_tip = ("Achievement % = Revenue (or Customers, per GM's target type) ÷ Adjusted Target\n"
                       "Adjusted Target = Base Target + any gap carried forward from last month\n"
-                      "Payout rate on MRR (base): Annual 1.0x · Quarterly 0.5x · Monthly and others 0.3x")
+                      "Payout rate on MRR (base): Annual 1.0x · Quarterly 0.5x · Monthly and others 0.3x\n"
+                      "Above 130% every rate is doubled (2x): Annual 2.0x · Quarterly 1.0x · Monthly and others 0.6x")
 aia_ft_trend_tip = ("• Leads = deals created that day\n"
                     "• FT Started = first-ever successful integration per account (internal excluded), counted on that day\n"
                     "• Activated = of those, accounts with 2+ real-usage days (green/amber) in the last 28\n"
